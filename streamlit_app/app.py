@@ -1797,6 +1797,24 @@ elif page == '🤖 AI 投研问答':
         analyze_btn = st.button('🚀 分析', type='primary', use_container_width=True)
 
     if analyze_btn and question:
+        # ====== 口径卡路由（DataAgent Layer 1: Deterministic Answer）======
+        try:
+            from data_agent.router import route_question
+            da_result = route_question(question)
+            if da_result["route"] == "deterministic":
+                st.markdown("---")
+                st.markdown("### 📋 口径卡确定性回答")
+                st.markdown(f"*路由置信度: {da_result['confidence']} | metric_key: {da_result['metric_key']}*")
+                st.markdown(da_result["answer"])
+                st.markdown("---")
+                st.caption("💡 此回答由口径卡系统生成（不经 LLM），数据可溯源至内部基准评测。")
+                st.session_state.chat_history.append({'role': 'user', 'content': question})
+                st.session_state.chat_history.append({'role': 'assistant', 'content': da_result["answer"]})
+                st.session_state.question_input = ''
+                st.stop()
+        except Exception as _da_e:
+            pass  # 口径卡路由失败不阻塞正常 AI 问答
+        # ====== END 口径卡路由 ======
         # 检测 LLM 配置 (B7)
         llm_config = get_llm_config()
         use_real_llm = llm_config['api_key'] is not None
