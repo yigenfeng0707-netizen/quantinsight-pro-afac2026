@@ -1689,20 +1689,20 @@ if page == '🏠 首页':
                     box-shadow: 0 2px 8px rgba(0,0,0,0.04);">
             <h3 style="color: #0A1628; margin: 0 0 16px 0; font-size: 1.15rem;">📰 平台动态</h3>
             <div style="border-left: 3px solid #00FF88; padding-left: 12px; margin: 8px 0;">
-                <div style="color: #6C757D; font-size: 0.75rem;">2026-07</div>
-                <div style="color: #0A1628; font-size: 0.9rem; font-weight: 500;">✅ ECS 生产部署 · SQLite 缓存加速</div>
+                <div style="color: #6C757D; font-size: 0.75rem;">2026-12</div>
+                <div style="color: #0A1628; font-size: 0.9rem; font-weight: 500;">🛡️ 质量管控系统上线 · 四道防线 + 口径卡 + 自主边界分级</div>
             </div>
             <div style="border-left: 3px solid #D4AF37; padding-left: 12px; margin: 8px 0;">
-                <div style="color: #6C757D; font-size: 0.75rem;">2026-06</div>
-                <div style="color: #0A1628; font-size: 0.9rem; font-weight: 500;">🏆 完成全模块回归测试</div>
+                <div style="color: #6C757D; font-size: 0.75rem;">2026-11</div>
+                <div style="color: #0A1628; font-size: 0.9rem; font-weight: 500;">🏆 幻觉率归零 · 504 题主集消融验证（S0/S1/S3）</div>
             </div>
             <div style="border-left: 3px solid #00D4FF; padding-left: 12px; margin: 8px 0;">
-                <div style="color: #6C757D; font-size: 0.75rem;">2026-06</div>
-                <div style="color: #0A1628; font-size: 0.9rem; font-weight: 500;">✅ SHAP 可解释性模块上线</div>
+                <div style="color: #6C757D; font-size: 0.75rem;">2026-11</div>
+                <div style="color: #0A1628; font-size: 0.9rem; font-weight: 500;">✅ 魔搭创空间部署 · SQLite 缓存加速 · CI 质量门禁</div>
             </div>
             <div style="border-left: 3px solid #8B95A5; padding-left: 12px; margin: 8px 0;">
-                <div style="color: #6C757D; font-size: 0.75rem;">2026-05</div>
-                <div style="color: #0A1628; font-size: 0.9rem; font-weight: 500;">📊 项目商业计划书 V1.0</div>
+                <div style="color: #6C757D; font-size: 0.75rem;">2026-07</div>
+                <div style="color: #0A1628; font-size: 0.9rem; font-weight: 500;">📊 SHAP 可解释性模块 · 全模块回归测试通过</div>
             </div>
         </div>
         """, unsafe_allow_html=True)
