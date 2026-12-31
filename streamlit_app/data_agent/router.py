@@ -6,8 +6,10 @@ from semantic.metrics.cards import METRIC_CARDS
 
 
 def _normalize(text):
-    """去除空白和标点，统一比较"""
-    return re.sub(r"[\s\u3000]+", "", text.lower())
+    """Type-safe normalization. Returns empty string for None/non-str."""
+    if not text or not isinstance(text, str):
+        return ""
+    return re.sub(r"[\\s\\u3000]+", "", text.lower())
 
 
 def match_metric_card(question):
