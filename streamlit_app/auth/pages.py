@@ -34,8 +34,8 @@ def render_login_page(session_mgr):
     """Render login form. Returns True if login successful."""
     st.markdown("""
     <div style="text-align:center; padding: 2rem 0 1rem;">
-        <h1 style="color:#1F4E78; font-size:2.2rem;">QuantInsight Pro</h1>
-        <p style="color:#666; font-size:1.1rem;">AI 驱动的另类数据量化投研平台</p>
+        <h1 style="color:#1F4E78; font-size:2.2rem;">金融量化洞见 QuantInsight Pro</h1>
+        <p style="color:#00D4FF; font-size:1.1rem;">让 AI 可解释，让投资更可信 ｜ OPC 超级个体创新创业大赛 · AI 软件创新与应用服务赛道</p>
     </div>
     """, unsafe_allow_html=True)
 

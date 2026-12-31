@@ -13,20 +13,49 @@ const shot = async (page, name) => {
 
 let browser = null;
 let ctx = null;
+const LAUNCH_ARGS = [
+  "--disable-blink-features=AutomationControlled",
+  "--disable-features=AutomationControlled",
+  "--no-sandbox",
+  "--disable-dev-shm-usage",
+];
 try {
-  browser = await chromium.launch({ headless: true });
-  console.log("BROWSER: bundled chromium");
+  browser = await chromium.launch({
+    headless: false,
+    args: LAUNCH_ARGS,
+  });
+  console.log("BROWSER: bundled chromium (HEADED + anti-detection)");
 } catch (e) {
-  console.log("bundled chromium missing, fallback system chrome + persistent profile");
+  console.log("bundled chromium failed, trying system chrome...");
+  try {
+    browser = await chromium.launch({
+      headless: false,
+      channel: "chrome",
+      args: LAUNCH_ARGS,
+    });
+    console.log("BROWSER: system chrome (HEADED + anti-detection)");
+  } catch (e2) {
+    console.log("system chrome also failed:", e2.message.slice(0, 100));
+  }
 }
 const pathMod = await import("path");
 const PROFILE = pathMod.resolve(".pw-profile");
 fs.mkdirSync(PROFILE, { recursive: true });
 if (browser) {
-  ctx = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1 });
+  ctx = await browser.newContext({
+    viewport: { width: 1920, height: 1080 },
+    deviceScaleFactor: 1,
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    locale: "zh-CN",
+    timezoneId: "Asia/Shanghai",
+  });
+  // Remove webdriver flag
+  await ctx.addInitScript(() => {
+    Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+  });
 } else {
   ctx = await chromium.launchPersistentContext(PROFILE, {
-    headless: true,
+    headless: false,
     channel: "chrome",
     viewport: { width: 1920, height: 1080 },
     deviceScaleFactor: 1,
@@ -37,7 +66,20 @@ const page = await ctx.newPage();
 page.setDefaultTimeout(90000);
 
 await page.goto(BASE, { waitUntil: "load" });
-await page.waitForTimeout(20000);
+
+// 轮询等待登录表单出现（最长 8 分钟，应对 PaaS 冷启动）
+console.log("Polling for login form (max 8 min)...");
+let loginFormReady = false;
+for (let i = 0; i < 48; i++) {
+  const cnt = await page.locator('input[placeholder="请输入用户名"]').count();
+  if (cnt > 0) { loginFormReady = true; break; }
+  await page.waitForTimeout(10000); // 每 10 秒检查一次
+}
+console.log("LOGIN FORM:", loginFormReady ? "ready" : "TIMEOUT after 8min");
+if (!loginFormReady) {
+  await shot(page, "99_timeout_debug.png");
+  throw new Error("Login form never appeared");
+}
 
 const tryLogin = async (user, pass) => {
   await page.locator('input[placeholder="请输入用户名"]').fill(user);

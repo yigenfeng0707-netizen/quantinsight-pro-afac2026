@@ -1417,6 +1417,7 @@ page_options = [
     '🔍 语义检索',
     '🧭 语义目录',
     '📊 行业分析',
+    '🛡️ 质量管控',
     '👤 个人中心',
 ]
 if _is_admin:
@@ -4867,3 +4868,57 @@ elif page == '⚙️ 管理后台':
         st.stop()
     from admin.dashboard import render_admin_dashboard
     render_admin_dashboard(_db)
+
+
+# ============== 页面：质量管控 ==============
+if page == '🛡️ 质量管控':
+    from features.competition_copy import QUALITY_CONTROL, METRIC_CARDS, AUTONOMY_MATRIX
+    st.markdown(f"### 🛡️ {QUALITY_CONTROL['title']}")
+    st.markdown(f"*{QUALITY_CONTROL['subtitle']}*")
+    st.markdown("---")
+
+    # 四道防线
+    for line in QUALITY_CONTROL['lines']:
+        col1, col2 = st.columns([1, 4])
+        with col1:
+            st.markdown(f"## {line['icon']}")
+        with col2:
+            st.markdown(f"**{line['name']}**")
+            st.markdown(f"{line['desc']}")
+            if line.get('detail'):
+                st.caption(line['detail'])
+            if line.get('metrics'):
+                m_cols = st.columns(len(line['metrics']))
+                for i, m in enumerate(line['metrics']):
+                    with m_cols[i]:
+                        st.markdown(
+                            "<div style='text-align:center;padding:8px;border-radius:8px;"
+                            "background:rgba(0,212,255,0.08);border:1px solid rgba(0,212,255,0.2);"
+                            "font-size:0.85rem;'>" + m + "</div>",
+                            unsafe_allow_html=True)
+        st.markdown("")
+
+    st.markdown("---")
+    st.markdown("### 口径卡")
+    st.markdown("*核心指标定义（全部为内部基准评测，504 题主集，消融三档 S0/S1/S3）*")
+
+    for card in METRIC_CARDS:
+        with st.expander(f"{card['name']} = {card['value']} (S0 基线: {card['prev']})"):
+            st.markdown(f"**定义**: {card['definition']}")
+            st.markdown(f"**口径边界**: {card['boundary']}")
+            st.markdown(f"**条件**: {card['condition']}")
+
+    st.markdown("---")
+    st.markdown(f"### {AUTONOMY_MATRIX['title']}")
+    for level in AUTONOMY_MATRIX['levels']:
+        _color = level.get('color', '#00D4FF')
+        st.markdown(
+            "<div style='padding:12px 16px;margin:8px 0;border-radius:10px;"
+            "background:rgba(0,212,255,0.05);border-left:4px solid " + _color + ";'>"
+            "<b style='color:" + _color + ";'>" + level['level'] + " · " + level['name'] + "</b> "
+            "<span style='color:#888;font-size:0.85rem;margin-left:8px;'>" + level['status'] + "</span><br>"
+            "<span style='color:#aaa;font-size:0.9rem;'>" + level['desc'] + "</span></div>",
+            unsafe_allow_html=True)
+
+    st.markdown("---")
+    st.caption("以上指标均为内部基准评测结果，可复现验证；不构成任何投资建议或收益承诺。")
