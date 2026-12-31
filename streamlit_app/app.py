@@ -1512,17 +1512,17 @@ if page == '🏠 首页':
                 <h1 style="color: #FFFFFF; margin: 0; font-size: 2.5rem; font-weight: 800;
                            background: linear-gradient(90deg, #00D4FF, #D4AF37);
                            -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-                           background-clip: text;">QuantInsight Pro</h1>
+                           background-clip: text;">金融量化洞见 QuantInsight Pro</h1>
             </div>
             <p style="color: #B8C5D6; font-size: 1.05rem; margin: 0 0 8px 0; font-weight: 400;">
-                第七届长三角金融科技创新与应用大赛 · 科技企业报名
+                OPC 超级个体创新创业大赛 · AI 软件创新与应用服务赛道
             </p>
             <p style="color: #B8C5D6; font-size: 1.0rem; margin: 0 0 16px 0; font-weight: 300;">
-                AI 另类数据量化投研 Demo · SHAP 可解释 · 多源数据融合
+                让 AI 可解释，让投资更可信 · 检索增强 + 确定性计算 + 引用过滤 · 幻觉率 29.14% → 0
             </p>
             <div class="qi-hero-stats" style="display: flex; gap: 24px; flex-wrap: wrap; margin-top: 16px;">
                 <div style="color: #00D4FF; font-size: 0.9rem;">
-                    <span style="color: #8B95A5;">🎯 申报方向</span> <b>智能投研 · 智能投顾 · 量化投资</b>
+                    <span style="color: #8B95A5;">🎯 申报方向</span> <b>幻觉率 29.14% → 0 · 504 题主集 · 可复现</b>
                 </div>
                 <div style="color: #D4AF37; font-size: 0.9rem;">
                     <span style="color: #8B95A5;">🤖 因子库</span> <b>200+</b>
@@ -1531,7 +1531,7 @@ if page == '🏠 首页':
                     <span style="color: #8B95A5;">📈 回测期</span> <b>11.4年</b>
                 </div>
                 <div style="color: #FF9F43; font-size: 0.9rem;">
-                    <span style="color: #8B95A5;">🧠 亮点</span> <b>SHAP 可解释</b>
+                    <span style="color: #8B95A5;">🧠 亮点</span> <b>三层架构 · 幻觉归零</b>
                 </div>
             </div>
         </div>
@@ -1598,7 +1598,7 @@ if page == '🏠 首页':
     # 核心功能介绍 - 升级版卡片
     st.markdown("""
     <h2 style="color: #0A1628; margin-bottom: 8px;">
-        🎯 比赛 Demo 核心模块 <span style="color: #D4AF37; font-size: 0.6em; font-weight: 400;">— 第七届长三角金融科技创新与应用大赛</span>
+        🎯 比赛 Demo 核心模块 <span style="color: #D4AF37; font-size: 0.6em; font-weight: 400;">— OPC 超级个体创新创业大赛</span>
     </h2>
     <p style="color: #6C757D; margin-bottom: 24px;">LLM + RAG · SHAP 可解释性 · 多源另类数据 · SQLite 缓存加速</p>
     """, unsafe_allow_html=True)
