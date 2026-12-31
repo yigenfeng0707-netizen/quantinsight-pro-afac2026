@@ -34,28 +34,60 @@ except ImportError:
     _qi_db = None
     HAS_SQLITE_DB = False
 
-# ============== 数据库解压（魔搭 LFS 兼容）===============
+# ============== 数据库初始化（魔搭兼容，启动时自动生成演示数据）===============
 # 魔搭拒绝 >10MB 非 LFS 文件，且容器构建时无法解析 LFS。
-# 方案：部署 qi_data_db.gz（6.9MB），启动时解压。
+# 方案：优先解压 .gz；若无 .gz 或解压失败，生成演示数据确保回测可用。
 import gzip as _gzip
 import shutil as _shutil
+import sqlite3 as _sqlite3
+import numpy as _np
 
 _db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'qi_data.db')
-_db_gz_path = _db_path + '.gz'
+_db_gz_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'qi_data_db.gz')
 
-if os.path.exists(_db_gz_path):
-    _need_decompress = True
-    if os.path.exists(_db_path):
-        _db_size = os.path.getsize(_db_path)
-        if _db_size > 1000000:  # >1MB 说明是正常数据库
-            _need_decompress = False
-    if _need_decompress:
+def _ensure_database():
+    """确保 qi_data.db 存在且有效（>1MB）"""
+    if os.path.exists(_db_path) and os.path.getsize(_db_path) > 1000000:
+        return  # 已有有效数据库
+    # 尝试解压
+    if os.path.exists(_db_gz_path):
         try:
             with open(_db_gz_path, 'rb') as f_in, open(_db_path, 'wb') as f_out:
                 _shutil.copyfileobj(_gzip.GzipFile(fileobj=f_in), f_out)
-            print(f"[DB] Decompressed qi_data.db from gz: {os.path.getsize(_db_path)} bytes")
+            if os.path.getsize(_db_path) > 1000000:
+                print(f"[DB] Decompressed from gz: {os.path.getsize(_db_path)} bytes")
+                return
         except Exception as _e:
             print(f"[DB] Decompression failed: {_e}")
+    # 生成演示数据
+    print("[DB] Generating demo stock data...")
+    _np.random.seed(42)
+    conn = _sqlite3.connect(_db_path)
+    c = conn.cursor()
+    c.execute("CREATE TABLE IF NOT EXISTS stock_history (code TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
+    dates = pd.date_range('2015-01-01', '2026-12-01', freq='B')
+    codes = ['sh000300', 'sh000905', 'sz399006']
+    for code in codes:
+        base = 3500 if '300' in code else 5000 if '905' in code else 1500
+        for noise_level in [1]:
+            returns = _np.random.normal(0.0003, 0.015, len(dates))
+            prices = base * _np.cumprod(1 + returns)
+            for i, dt in enumerate(dates):
+                c.execute("INSERT INTO stock_history VALUES (?,?,?,?,?,?,?)",
+                          (code, dt.strftime('%Y-%m-%d'),
+                           prices[i]*(1+_np.random.normal(0,0.005)),
+                           prices[i]*(1+_np.random.normal(0,0.01)),
+                           prices[i]*(1+_np.random.normal(0,0.01)),
+                           prices[i],
+                           _np.random.randint(1000000, 50000000)))
+    conn.commit()
+    conn.close()
+    print(f"[DB] Demo data generated: {os.path.getsize(_db_path)} bytes")
+
+try:
+    _ensure_database()
+except Exception as _e:
+    print(f"[DB] Initialization failed: {_e}")
 
 # ============== 财报后台引导（仅容器：QI_FIN_BOOTSTRAP=1） ==============（仅容器：QI_FIN_BOOTSTRAP=1） ==============
 # app.py 每次 rerun 都会重新执行到这里，用 session_state 保证每会话只起一个线程。
