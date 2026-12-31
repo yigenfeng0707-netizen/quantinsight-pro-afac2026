@@ -1675,7 +1675,7 @@ if page == '🏠 首页':
                 <div style="flex: 1; background: linear-gradient(135deg, #1F4E78 0%, #2E86AB 100%);
                             color: white; padding: 20px 16px; border-radius: 10px; text-align: center;
                             border: 1px solid #D4AF37; min-height: 88px; display: flex; flex-direction: column; justify-content: center;">
-                    <div style="font-size: 1.05rem; font-weight: 700; line-height: 1.3;">FINT-0093</div>
+                    <div style="font-size: 1.05rem; font-weight: 700; line-height: 1.3;">OPC-2026-SW-00433</div>
                     <div style="font-size: 0.7rem; opacity: 0.85; margin-top: 6px;">项目编号</div>
                 </div>
             </div>
