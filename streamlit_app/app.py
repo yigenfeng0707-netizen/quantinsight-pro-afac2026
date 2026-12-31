@@ -34,7 +34,30 @@ except ImportError:
     _qi_db = None
     HAS_SQLITE_DB = False
 
-# ============== 财报后台引导（仅容器：QI_FIN_BOOTSTRAP=1） ==============
+# ============== 数据库解压（魔搭 LFS 兼容）===============
+# 魔搭拒绝 >10MB 非 LFS 文件，且容器构建时无法解析 LFS。
+# 方案：部署 qi_data.db.gz（6.9MB），启动时解压。
+import gzip as _gzip
+import shutil as _shutil
+
+_db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'qi_data.db')
+_db_gz_path = _db_path + '.gz'
+
+if os.path.exists(_db_gz_path):
+    _need_decompress = True
+    if os.path.exists(_db_path):
+        _db_size = os.path.getsize(_db_path)
+        if _db_size > 1000000:  # >1MB 说明是正常数据库
+            _need_decompress = False
+    if _need_decompress:
+        try:
+            with open(_db_gz_path, 'rb') as f_in, open(_db_path, 'wb') as f_out:
+                _shutil.copyfileobj(_gzip.GzipFile(fileobj=f_in), f_out)
+            print(f"[DB] Decompressed qi_data.db from gz: {os.path.getsize(_db_path)} bytes")
+        except Exception as _e:
+            print(f"[DB] Decompression failed: {_e}")
+
+# ============== 财报后台引导（仅容器：QI_FIN_BOOTSTRAP=1） ==============（仅容器：QI_FIN_BOOTSTRAP=1） ==============
 # app.py 每次 rerun 都会重新执行到这里，用 session_state 保证每会话只起一个线程。
 # 线程跑 scripts/build_financials.py（幂等 --skip-if-rows），失败静默——绝不影响主服务。
 import os as _os

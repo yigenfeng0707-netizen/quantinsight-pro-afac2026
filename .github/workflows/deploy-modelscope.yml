@@ -73,6 +73,7 @@ jobs:
             --exclude='_test_*.mjs' \
             --exclude='_bt.mjs' \
             --exclude='.streamlit/secrets.toml' \
+            --exclude='*.db' \
             --exclude='*.db-shm' \
             --exclude='*.db-wal' \
             streamlit_app/ studio/
