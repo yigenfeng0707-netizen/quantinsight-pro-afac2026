@@ -128,7 +128,7 @@ jobs:
           # 里已是 LFS 规则）。先落地本地 .gitattributes 再 add，让 data/*.db 以
           # 指针形式入库，实体走 LFS 存储，否则 push 会被 pre-receive 拒收。
           git lfs install || { echo "::error::git-lfs 不可用"; exit 1; }
-          printf '*.db* filter=lfs diff=lfs merge=lfs -text\n*.pkl filter=lfs diff=lfs merge=lfs -text\n' > .gitattributes
+          printf '*.db filter=lfs diff=lfs merge=lfs -text\n*.pkl filter=lfs diff=lfs merge=lfs -text\n' > .gitattributes
           git add -A
           # 显式重 add 兜底：确保 db/model 文件确实被 lfs filter 转换为指针
           for f in $(git diff --cached --name-only --diff-filter=A | grep -E '\.(db|pkl)$' || true); do

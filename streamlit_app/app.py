@@ -36,7 +36,7 @@ except ImportError:
 
 # ============== 数据库解压（魔搭 LFS 兼容）===============
 # 魔搭拒绝 >10MB 非 LFS 文件，且容器构建时无法解析 LFS。
-# 方案：部署 qi_data.db.gz（6.9MB），启动时解压。
+# 方案：部署 qi_data_db.gz（6.9MB），启动时解压。
 import gzip as _gzip
 import shutil as _shutil
 
