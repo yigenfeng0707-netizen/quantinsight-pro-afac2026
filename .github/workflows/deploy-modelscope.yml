@@ -87,7 +87,7 @@ jobs:
           rm -f studio/.streamlit/.gitignore studio/.streamlit/secrets.toml.gitignore 2>/dev/null || true
           # 优先使用云知声 API（LLM_API_KEY），回退到 LongCat
           if [ -n "${{ secrets.LLM_API_KEY }}" ]; then
-            printf 'LONGCAT_API_KEY = "%s"\nLONGCAT_MODEL = "glm-5.3"\nLONGCAT_BASE_URL = "https://ai-api.minekuai.cn/v1/chat/completions"\n' \
+            printf 'LONGCAT_API_KEY = "%s"\nLONGCAT_MODEL = "GLM-5.3-Flash"\nLONGCAT_BASE_URL = "https://developer.amd.com.cn/radeon/api/v1/chat/completions"\n' \
               "${{ secrets.LLM_API_KEY }}" > studio/.streamlit/secrets.toml
             echo "secrets.toml OK (云知声 API glm-5.3 已注入)"
           elif [ -n "${{ secrets.LONGCAT_API_KEY }}" ]; then
