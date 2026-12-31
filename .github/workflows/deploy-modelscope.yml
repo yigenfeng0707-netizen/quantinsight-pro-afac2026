@@ -28,8 +28,10 @@ jobs:
     if: github.repository == 'yigenfeng0707-netizen/quantinsight-pro-afac2026'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout (with LFS)
         uses: actions/checkout@v4
+        with:
+          lfs: true
 
       - name: Create Studio if not exists
         env:
@@ -96,6 +98,16 @@ jobs:
             echo "secrets.toml OK (LongCat API 已注入)"
           else
             echo "::warning::LLM_API_KEY / LONGCAT_API_KEY 均未配置，AI 问答将为 Mock 模式"
+          fi
+          echo '--- 检查 qi_data.db ---'
+          ls -lh studio/data/qi_data.db 2>/dev/null || echo 'WARNING: qi_data.db not found!'
+          if [ -f studio/data/qi_data.db ]; then
+            SIZE=$(stat -c%s studio/data/qi_data.db 2>/dev/null || wc -c < studio/data/qi_data.db)
+            if [ "$SIZE" -lt 1000000 ]; then
+              echo "WARNING: qi_data.db is only $SIZE bytes (LFS pointer?)"
+            else
+              echo "qi_data.db OK: $SIZE bytes"
+            fi
           fi
           echo "--- payload ---"
           du -sh studio/
