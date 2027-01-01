@@ -95,3 +95,59 @@ def test_not_null_constraint_maps_to_constraint_rejected_without_retry():
         sink.emit(bad)
     assert ei.value.sqlstate == "23502"
     assert sink.attempts == 1
+
+
+def test_runtime_document_store_pg_upsert_version_and_feature_roundtrip(monkeypatch):
+    """QI-DL-035 运行期 JSON 入 PG：app_state.documents 原子 UPSERT / version 递增 / 预警类端到端读写 PG。"""
+    from db.runtime_state import PgDocumentStore
+    from features import alert_system as AS
+
+    st = DBSettings(backend=BACKEND_POSTGRES, pg_dsn=PG_DSN)
+    ns = "it_runtime_" + uuid.uuid4().hex[:8]
+    s1 = PgDocumentStore(ns, "alerts", settings=st)
+    assert s1.load() == []
+    s1.save([{"alert_id": "a1", "threshold": 10.0}])
+    s2 = PgDocumentStore(ns, "alerts", settings=st)
+    assert s2.load() == [{"alert_id": "a1", "threshold": 10.0}]
+    s2.save([{"alert_id": "a1", "threshold": 20.0}, {"alert_id": "a2", "threshold": 5.0}])
+
+    with _admin_conn() as conn:
+        rows = conn.execute("SELECT version, payload FROM app_state.documents WHERE namespace=%s AND doc_id='alerts'",
+                            (ns,)).fetchall()
+    assert len(rows) == 1 and int(rows[0][0]) == 2  # 单行原子替换，version 1 -> 2
+    assert len(rows[0][1]) == 2 and rows[0][1][0]["threshold"] == 20.0
+
+    # 特征类在 PG 存储下端到端读写 PG（patch 到消费模块绑定处，不依赖本地 alerts.json）
+    ns_feat = "alert_it_" + uuid.uuid4().hex[:6]
+    monkeypatch.setattr(AS, "build_document_store",
+                        lambda _n, _d, _p: PgDocumentStore(ns_feat, "alerts", settings=st))
+    try:
+        eng = AS.SmartAlertEngine()
+        a = eng.parse_nl_alert("贵州茅台涨到1800元提醒")
+        eng.add_alert(a)
+        eng2 = AS.SmartAlertEngine()
+        assert len(eng2._alerts) == 1 and eng2._alerts[0] == eng._alerts[0]  # 完整往返一致（不耦合解析器分词细节）
+        eng2.remove_alert(a.alert_id)
+        assert AS.SmartAlertEngine()._alerts == []
+    finally:
+        with _admin_conn() as conn:
+            conn.execute("DELETE FROM app_state.documents WHERE namespace IN (%s, %s)", (ns, ns_feat))
+
+
+def test_runtime_documents_qi_app_crud_and_dataagent_no_access():
+    """qi_app 对 app_state.documents 有 CRUD；qi_dataagent_ro 无 app_state USAGE（权限最小化）。"""
+    with _app_conn() as app:
+        app.execute("INSERT INTO app_state.documents (namespace, doc_id, payload) VALUES ('perm_it','d','[1]'::jsonb)")
+        assert app.execute("SELECT payload FROM app_state.documents WHERE namespace='perm_it'").fetchone()[0] == [1]
+        app.execute("UPDATE app_state.documents SET payload='[2]'::jsonb WHERE namespace='perm_it'")
+        app.execute("DELETE FROM app_state.documents WHERE namespace='perm_it'")
+
+    # qi_dataagent_ro 口令由 05_guard_selfcheck 环境变量提供（ci_run 写入 ADMIN_PW/DATAAGENT_RO_PW）
+    import os
+    ro_pw = os.environ.get("QI_DATAAGENT_RO_PW", "")
+    if ro_pw:
+        import psycopg
+        host_dsn = ADMIN_DSN.split("://", 1)[1]
+        ro_dsn = f"postgresql://qi_dataagent_ro:{ro_pw}@{host_dsn.split('@', 1)[1]}"
+        with psycopg.connect(ro_dsn, autocommit=True) as ro:
+            _expect_pg_deny(lambda: ro.execute("SELECT count(*) FROM app_state.documents").fetchall())

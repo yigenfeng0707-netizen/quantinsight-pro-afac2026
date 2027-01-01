@@ -3,7 +3,7 @@
 #
 # 按 deploy/pg/README.md 的命令序列 1→5，对一个【已在运行】的 PG 实例依次执行：
 #   00                 等待实例就绪（最多 ~60 s）并打印 version() / TimeZone
-#   01 01_schema.sql          建 5 角色 / 3 schema / 21 表（幂等；重跑会把三个 LOGIN 角色口令重置为本次传入值）
+#   01 01_schema.sql          建 5 角色 / 4 schema / 23 表（幂等；重跑会把三个 LOGIN 角色口令重置为本次传入值）
 #   02 02_migrate.py          迁移：源库只读快照 → 单事务 DELETE+COPY（可重跑）；manifest 写到仓库之外
 #   03 03_verify.sql          PG 侧校验：行数 / 逐列汇总 / 不变量 / data_meta
 #   04 04_reconcile.py        SQLite↔PG 逐行逐位对账 → 断言行 "RESULT: PASS — all tables bit-identical"
@@ -147,7 +147,7 @@ step_00() {
 }
 
 # ---------------------------------------------------------------- 1→5（README 命令序列）
-# 1) 建 5 角色 + 3 schema（幂等；-v ON_ERROR_STOP=1 + 三个口令变量，口令不落盘）
+# 1) 建 5 角色 + 4 schema（幂等；-v ON_ERROR_STOP=1 + 三个口令变量，口令不落盘）
 step_01() {
   run_psql -v ON_ERROR_STOP=1 -v qi_app_pw="$QI_APP_PW" -v qi_etl_pw="$QI_ETL_PW" -v qi_ro_pw="$QI_RO_PW" \
     < "$SCRIPT_DIR/01_schema.sql"
@@ -169,7 +169,7 @@ step_05() { "$PY" "$PG_DIR/05_guard_selfcheck.py"; }
 echo "DB Gates：container=${PG_CONTAINER:-<本机 psql>} host=$QI_PG_HOST port=$QI_PG_PORT db=$PG_DB"
 echo "  源库：$SRC_DIR    工件：$PG_DIR    日志：$LOG_DIR    PY=$PY"
 run_step 00 "等待 PostgreSQL 就绪 + 版本" "$LOG_DIR/00_ready.log" step_00
-run_step 01 "01_schema.sql 建 5 角色 / 3 schema / 21 表" "$LOG_DIR/01_schema.log" step_01
+run_step 01 "01_schema.sql 建 5 角色 / 4 schema / 23 表" "$LOG_DIR/01_schema.log" step_01
 run_step 02 "02_migrate.py SQLite → PostgreSQL 迁移" "$LOG_DIR/02_migrate.log" step_02
 run_step 03 "03_verify.sql PG 侧校验" "$LOG_DIR/03_verify.log" step_03
 run_step 04 "04_reconcile.py 逐行逐位对账" "$LOG_DIR/04_reconcile.log" step_04

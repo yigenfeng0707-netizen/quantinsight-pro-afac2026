@@ -20,6 +20,8 @@ from typing import Optional
 
 import pandas as pd
 
+from db.runtime_state import build_document_store
+
 logger = logging.getLogger(__name__)
 
 ALERTS_DIR = Path(__file__).parent.parent.parent / "_alerts_data"
@@ -45,22 +47,18 @@ class SmartAlertEngine:
 
     def __init__(self):
         ALERTS_DIR.mkdir(parents=True, exist_ok=True)
+        self._store = build_document_store("alert_system", "alerts", lambda: ALERTS_DIR / "alerts.json")
         self._alerts: list[Alert] = []
         self._load_alerts()
 
     def _load_alerts(self):
-        path = ALERTS_DIR / "alerts.json"
-        if path.exists():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                self._alerts = [Alert(**a) for a in data]
-            except Exception:
-                self._alerts = []
+        try:
+            self._alerts = [Alert(**a) for a in self._store.load()]
+        except Exception:
+            self._alerts = []
 
     def _save_alerts(self):
-        path = ALERTS_DIR / "alerts.json"
-        data = [asdict(a) for a in self._alerts]
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._store.save([asdict(a) for a in self._alerts])
 
     def parse_nl_alert(self, text: str) -> Alert:
         """
