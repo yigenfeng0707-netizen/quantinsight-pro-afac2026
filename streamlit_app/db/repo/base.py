@@ -4,7 +4,7 @@
 读路径 ``read()``：ro engine + AUTOCOMMIT——``mode=ro`` + ``query_only``，物理上无法写入；语句预算
 ``stmt_read_ms``，可按次放宽（``budget_ms``，仅供已知有界的分析读）。
 写路径 ``write()``：rw engine + ``begin()`` → ``BEGIN IMMEDIATE`` 先拿写锁 → 退出 commit / 异常 rollback。
-两者退出都 close（NullPool，不留长连接——与 ``db.session.connection()`` 的 A5/A9 语义一致）。
+两者退出都 close（SQLite 为 NullPool 每次开关；PG 归还 QueuePool 并 pre_ping，预算 ``budget_ms`` 用后复位）。
 """
 
 from __future__ import annotations
@@ -34,14 +34,25 @@ class Repository:
     @contextmanager
     def read(self, *, budget_ms: Optional[int] = None) -> Iterator:
         conn = self._engine.sa(read_only=True).connect().execution_options(isolation_level="AUTOCOMMIT")
+        pg_overridden = False
         try:
             if budget_ms is not None and not self.is_pg:
                 # engine 的 connect 事件已按 stmt_read_ms 装了预算；这里按次覆盖（重装即重置 deadline）。
-                # set_progress_handler 为 sqlite3 专有；PG 语句超时由角色 GUC statement_timeout 承担（QI-DL-035）。
                 _session._install_stmt_budget(conn.connection.dbapi_connection, int(budget_ms))
+            elif budget_ms is not None and int(budget_ms) > 0:
+                # PG：AUTOCOMMIT 下会话级 SET 立即生效（不能 SET LOCAL——无事务块时 SET LOCAL 不生效）；
+                # 退出前 RESET 恢复角色/启动期默认，避免把临时预算带回池里污染后续借用者。
+                conn.exec_driver_sql(f"SET statement_timeout = {int(budget_ms)}")
+                pg_overridden = True
             yield conn
         finally:
-            conn.close()
+            try:
+                if pg_overridden:
+                    conn.exec_driver_sql("RESET statement_timeout")
+            except Exception:
+                pass            # 连接已坏时 close() 归还池，pool_pre_ping 会淘汰坏连接
+            finally:
+                conn.close()
 
     @contextmanager
     def write(self) -> Iterator:

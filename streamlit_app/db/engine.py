@@ -26,6 +26,31 @@ SQLITE_PRAGMAS: Dict[str, Any] = {
     "foreign_keys": "ON",
 }
 
+# PG 按角色/读写分级连接池（QI-DL-035 第一步）：
+# - 仓库层统一走 SA QueuePool，不在其上叠加 psycopg_pool（避免池上加池导致连接数翻倍）。
+# - rw：min 常驻 pool_size=2，max = pool_size + max_overflow = 10（Spec min 2 / max 10）。
+# - ro：pool_size=2，max = 4——兼容 01_schema.sql 中 qi_dataagent_ro 的 CONNECTION LIMIT 4；
+#   即便 ro/rw 同用 qi_app 账号，峰值合计 14 也低于其 CONNECTION LIMIT 20。
+PG_POOL_PROFILES: Dict[str, Dict[str, Any]] = {
+    "rw": {"pool_size": 2, "max_overflow": 8, "pool_timeout": 5.0, "pool_recycle": 1800},
+    "ro": {"pool_size": 2, "max_overflow": 2, "pool_timeout": 5.0, "pool_recycle": 1800},
+}
+# 写路径会话 statement_timeout 上限：与 01_schema.sql 的 qi_app GUC（30s）一致，
+# 防止 stmt_write_ms 默认 120s 把服务端 30s 护栏放大（会话 SET 会覆盖角色 GUC）。
+PG_RW_STMT_TIMEOUT_MAX_MS = 30_000
+
+
+def pg_pool_capacity(read_only: bool) -> int:
+    """单 Engine 对应池的最大物理连接数（pool_size + max_overflow）。"""
+    p = PG_POOL_PROFILES["ro" if read_only else "rw"]
+    return int(p["pool_size"] + p["max_overflow"])
+
+
+def pg_statement_timeout_ms(settings: DBSettings, *, read_only: bool) -> int:
+    """该池启动期下发的 ``statement_timeout``（毫秒）；≤0 表示不下发、继承角色 GUC。"""
+    raw_ms = int(settings.stmt_read_ms if read_only else settings.stmt_write_ms)
+    return min(raw_ms, PG_RW_STMT_TIMEOUT_MAX_MS) if not read_only else raw_ms
+
 
 def build_sa_engine(settings: DBSettings, *, read_only: bool = False):
     """SQLAlchemy Core engine（QI-DL-032 仓库层的连接来源）。
@@ -39,15 +64,35 @@ def build_sa_engine(settings: DBSettings, *, read_only: bool = False):
     - **ro**（``read_only=True``）：``mode=ro`` + ``query_only``，物理上无法写入；不装 begin 监听
       （只读连接上 BEGIN IMMEDIATE 会失败），仓库层用 AUTOCOMMIT 读。
 
-    PG（``QI_PG_DSN``，QI-DL-033）：``postgresql+psycopg://`` + ``pool_pre_ping=True``；按角色分池的容量
-    参数与 ``statement_timeout`` 分级由 QI-DL-035 细化。ro/rw 的角色权限由 01_schema.sql 的 GUC/GRANT 保证
-    （``qi_app`` / ``qi_etl`` / ``qi_dataagent_ro``）。
+    PG（``QI_PG_DSN`` / ``QI_PG_RO_DSN``，QI-DL-033 + QI-DL-035）：``postgresql+psycopg://`` + QueuePool
+    按读写分池（容量见 ``PG_POOL_PROFILES``）+ ``pool_pre_ping=True`` + 启动期 ``-c statement_timeout``
+    分级（``stmt_read_ms`` / ``stmt_write_ms``，写封顶 ``PG_RW_STMT_TIMEOUT_MAX_MS``；预算 ≤0 时不下发，
+    保留角色 GUC）。会话级 ``statement_timeout`` 会覆盖角色 GUC：调用方若把 ``pg_ro_dsn`` 指向
+    ``qi_dataagent_ro`` 等带严格 GUC 的角色，需自行确保 ``stmt_read_ms`` 不放宽其预算（DataAgent 的
+    5s 强制护栏由 QI-DL-036 护栏层另行 ``SET LOCAL`` 兜底）。ro/rw 权限由 01_schema.sql 的 GRANT/GUC 保证。
     """
     if settings.backend == BACKEND_POSTGRES:
-        if not settings.pg_dsn:
+        dsn = settings.pg_ro_dsn if (read_only and settings.pg_ro_dsn) else settings.pg_dsn
+        if not dsn:
             raise PermanentDBError("backend=postgres 需要 QI_PG_DSN")
         from sqlalchemy import create_engine
-        return create_engine(pg_sa_url(settings.pg_dsn), pool_pre_ping=True)
+        from sqlalchemy.pool import QueuePool
+
+        profile = PG_POOL_PROFILES["ro" if read_only else "rw"]
+        stmt_ms = pg_statement_timeout_ms(settings, read_only=read_only)
+        connect_args: Dict[str, Any] = {}
+        if stmt_ms > 0:
+            connect_args["options"] = f"-c statement_timeout={stmt_ms}"
+        return create_engine(
+            pg_sa_url(dsn),
+            poolclass=QueuePool,
+            pool_size=profile["pool_size"],
+            max_overflow=profile["max_overflow"],
+            pool_timeout=profile["pool_timeout"],
+            pool_recycle=profile["pool_recycle"],
+            pool_pre_ping=True,
+            connect_args=connect_args,
+        )
     if settings.backend != BACKEND_SQLITE:
         raise PermanentDBError(f"backend={settings.backend!r} 不支持（支持 {BACKEND_SQLITE} / {BACKEND_POSTGRES}）")
     if settings.sqlite_path is None:
@@ -122,6 +167,7 @@ class Engine:
             "stmt_read_ms": s.stmt_read_ms,
             "stmt_write_ms": s.stmt_write_ms,
         }
+        # pg_dsn / pg_ro_dsn 含口令，刻意不进 describe()（有单测守卫）
 
     def connect(self, **kwargs):
         """便捷入口：等价于 ``db.session.connection(settings=self.settings, **kwargs)``。"""
