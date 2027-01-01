@@ -205,12 +205,14 @@ def default_targets(include_qi: Optional[bool] = None) -> dict:
     """默认快照目标：users.db 必须；audit.db 若存在；qi_data.db 可选。
 
     始终列出 audit：启动还原时本地可能不存在而快照存在；``snapshot()`` 对不存在的本地库会跳过。
+    audit 路径复用 ``db.config.resolve_audit_db_path()``（``QI_AUDIT_DB`` 可覆盖），与审计 sink 写入位置一致。
     """
     from auth.database import resolve_users_db_path  # 延迟导入：auth 不依赖本模块，无环
     from features.sqlite_data_layer import resolve_db_path
+    from db.config import resolve_audit_db_path
 
     users = Path(resolve_users_db_path())
-    targets = {"users": users, "audit": users.with_name("audit.db")}
+    targets = {"users": users, "audit": Path(resolve_audit_db_path())}
     if include_qi if include_qi is not None else include_qi_in_snapshot():
         targets["qi_data"] = Path(resolve_db_path())
     return targets

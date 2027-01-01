@@ -9,13 +9,18 @@ Tables:
 - activation_codes: admin-generated activation codes
 - registration_attempts: IP-based rate limiting
 
+QI-DL-016: ``log_login``（成功/失败）与 ``create_user`` 成功路径发 ``auth.login`` / ``auth.register``
+审计事件（独立 audit.db，见 ``db/audit.py``）。
+
 License: MIT
 """
 
 import sqlite3
 import os
 import hashlib
+import logging
 import secrets
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -23,6 +28,8 @@ try:
     import bcrypt
 except ImportError:
     bcrypt = None
+
+logger = logging.getLogger(__name__)
 
 DB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data')
 
@@ -61,19 +68,62 @@ def _verify_password(password: str, stored_hash: str) -> bool:
     return False
 
 
+def _emit_audit(action: str, *, actor: str, resource: str, outcome: str, detail=None) -> bool:
+    """发一条审计事件（QI-DL-016）。
+
+    **fail-open（本波保守选择）**：审计写失败只记日志、不阻断——登录 / 注册不能因审计挂掉。
+    P1 将按 Spec 改为 fail-closed（届时只需在此处把异常向上抛，调用点不变）。
+    """
+    try:
+        from db.audit import AuditEvent, get_audit_sink  # 延迟导入：auth 不在导入期依赖 db.audit
+        get_audit_sink().emit(AuditEvent.create(
+            action, actor=actor, resource=resource, outcome=outcome, detail=detail))
+        return True
+    except Exception as e:  # noqa: BLE001 - 审计通道任何异常都不得阻断业务路径
+        logger.warning("审计事件 %s 写入失败（fail-open，忽略）: %s", action, e)
+        return False
+
+
 class UserDB:
     """SQLite user database"""
 
     def __init__(self, db_path: str = None):
         self.db_path = db_path or resolve_users_db_path()
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        # A9：busy_timeout 取 DBSettings（QI_DB_BUSY_TIMEOUT_MS，默认 5000ms；此前为 0 = 立即 "database is locked"）
+        try:
+            from db.config import DBSettings
+            self._busy_timeout_ms = int(DBSettings.from_env().busy_timeout_ms)
+        except Exception as e:  # noqa: BLE001 - 配置异常退回规范默认，不影响建库
+            logger.warning("读取 DBSettings 失败，busy_timeout 用默认 5000ms: %s", e)
+            self._busy_timeout_ms = 5000
         self._init_db()
 
+    @contextmanager
     def _conn(self):
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+        """每次调用新建连接，退出时 commit / rollback 并 **close**（A9）。
+
+        PRAGMA：WAL（已是 WAL 则不再切换）、busy_timeout、**foreign_keys=ON**（A10：FK 早已声明但从未启用；
+        已核实生产库 0 孤儿，启用安全）。
+        """
+        conn = sqlite3.connect(self.db_path, timeout=self._busy_timeout_ms / 1000.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms}")
+            mode = conn.execute("PRAGMA journal_mode").fetchone()
+            if not mode or str(mode[0]).lower() != "wal":
+                conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            yield conn
+            conn.commit()
+        except BaseException:
+            try:
+                conn.rollback()
+            except sqlite3.Error:  # pragma: no cover
+                pass
+            raise
+        finally:
+            conn.close()
 
     def _init_db(self):
         with self._conn() as conn:
@@ -134,9 +184,12 @@ class UserDB:
                     (username, email, pw_hash, now, now)
                 )
                 user_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-                return {'ok': True, 'user_id': user_id}
             except sqlite3.IntegrityError:
                 return {'ok': False, 'error': '用户名已存在'}
+        # 注册成功 → 审计（actor=用户名, resource=page:register）；写失败只记日志不阻断（fail-open）
+        _emit_audit('auth.register', actor=str(username), resource='page:register', outcome='success',
+                    detail={'user_id': int(user_id), 'has_email': bool(email)})
+        return {'ok': True, 'user_id': user_id}
 
     def verify_user(self, username: str, password: str) -> Optional[dict]:
         with self._conn() as conn:
@@ -160,12 +213,26 @@ class UserDB:
                 (1 if used else 0, now, user_id)
             )
 
-    def log_login(self, user_id: int, ip: str = '', ua: str = ''):
-        with self._conn() as conn:
-            conn.execute(
-                "INSERT INTO login_history (user_id, login_time, ip_address, user_agent) VALUES (?,?,?,?)",
-                (user_id, datetime.now().isoformat(), ip, ua)
-            )
+    def log_login(self, user_id: Optional[int], ip: str = '', ua: str = '', *,
+                  outcome: str = 'success', username: Optional[str] = None):
+        """记录登录：成功 → login_history 一行；成功 / 失败都发 ``auth.login`` 审计事件。
+
+        失败时 ``user_id`` 可为 None（只审计，不写 login_history——该表 FK 到 users，且失败本来就不该计入）。
+        ``username`` 缺省时按 ``user_id`` 反查（多一次 SELECT）。审计写失败只记日志不阻断（fail-open）。
+        """
+        if outcome == 'success' and user_id is not None:
+            with self._conn() as conn:
+                conn.execute(
+                    "INSERT INTO login_history (user_id, login_time, ip_address, user_agent) VALUES (?,?,?,?)",
+                    (user_id, datetime.now().isoformat(), ip, ua)
+                )
+            if not username:
+                try:
+                    username = (self.get_user(int(user_id)) or {}).get('username')
+                except Exception:  # noqa: BLE001 - 反查失败不影响审计发送
+                    username = None
+        _emit_audit('auth.login', actor=str(username or ''), resource='page:login', outcome=outcome,
+                    detail={'user_id': user_id, 'ip': ip, 'user_agent': (ua or '')[:200]})
 
     def log_usage(self, user_id: int, action: str, page: str = '', details: str = ''):
         with self._conn() as conn:

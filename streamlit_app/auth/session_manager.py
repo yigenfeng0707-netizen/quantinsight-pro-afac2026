@@ -28,6 +28,8 @@ class SessionManager:
     def login(self, session_state, username: str, password: str, ip: str = '', ua: str = '') -> dict:
         user = self.db.verify_user(username, password)
         if not user:
+            # 失败也审计（auth.login outcome=failure；只进 audit.db，不写 login_history）
+            self.db.log_login(None, ip, ua, outcome='failure', username=username)
             return {'ok': False, 'error': '用户名或密码错误'}
 
         session_state.auth_user_id = user['id']
@@ -36,7 +38,7 @@ class SessionManager:
         session_state.auth_login_time = datetime.now().isoformat()
         session_state.auth_trial_used = bool(user['trial_used'])
 
-        self.db.log_login(user['id'], ip, ua)
+        self.db.log_login(user['id'], ip, ua, username=user['username'])
         return {'ok': True, 'user': user}
 
     def logout(self, session_state):
