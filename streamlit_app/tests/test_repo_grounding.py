@@ -135,9 +135,58 @@ def test_grounder_templates_via_repo(qi_db):
     assert len(t2) == 1
     expect = round((bars[30][3] / bars[0][3] - 1) * 100, 2)
     assert t2[0]["answer"] == f"{expect}"
+    t3 = g._ground_computed_queries(
+        "2026-10-01 至 2026-10-31 区间，600519 与 300750 的区间涨跌幅之差是多少个百分点（600519 减 300750）？")
+    assert len(t3) == 1
+    ret_a = (bars[30][3] / bars[0][3] - 1) * 100
+    ret_b = (bars[92][3] / bars[62][3] - 1) * 100   # 300750：bars[62..92]
+    assert t3[0]["answer"] == f"{round(ret_a - ret_b, 2)}"
+    assert t3[0]["date"] == "2026-10-31" and "区间涨跌幅之差" in t3[0]["description"]
     t5 = g._ground_computed_queries(
         "在 2026-10-01 至 2026-10-31 区间内，区间涨幅排名前 3 的标的中，平均换手率最低的那只，其区间涨幅是多少")
     assert len(t5) == 1 and t5[0]["description"].endswith("其区间涨幅")
+
+
+def test_orchestrator_passes_original_question_to_agent(monkeypatch):
+    """时间接地附加文本进 task，但原始问题必须经 context 透传给子 Agent（QI-DL-040）。"""
+    from ai import sub_agents as SA
+    from ai.agent_orchestrator import MainAgent
+
+    captured = {}
+
+    class FakeAgent:
+        def execute(self, task, context=None):
+            captured["task"] = task
+            captured["context"] = context
+            return SA.AgentResult(agent_name="analysis", success=True, summary="ok")
+
+    monkeypatch.setattr(SA, "get_agent", lambda *a, **k: FakeAgent())
+    tc = "【时间基准】数据截止：2026-07-08"
+    m = MainAgent(cache_manager=None, llm_config={}, qi_db=None, time_context=tc)
+    q = "600519 最新价"
+    m._execute({"sub_tasks": [{"agent": "analysis", "task": f"{q}\n\n{tc}"}]}, q)
+    assert captured["context"]["question"] == q
+    assert "2026-07-08" in captured["task"]          # LLM 仍看到时间接地文本
+
+
+def test_analysis_agent_grounds_original_question(monkeypatch, qi_db):
+    """AnalysisAgent 的确定性接地只用原始问题，不把数据截止日当查询日期。"""
+    from ai import sub_agents as SA
+    from ai.data_grounder import DataGrounder
+
+    seen = {}
+
+    def fake_ground(self, question):
+        seen["q"] = question
+        return {"context_text": "ctx", "point_hits": [], "computed": [], "financial_hits": []}
+
+    monkeypatch.setattr(DataGrounder, "ground", fake_ground)
+    monkeypatch.setattr(SA, "_call_llm", lambda messages, llm_config, temperature=0.7: '{"summary": "ok"}')
+    ag = SA.AnalysisAgent(cache_manager=None, llm_config={}, qi_db=qi_db)
+    q = "600519 最新价"
+    res = ag.execute(f"{q}\n\n【时间基准】数据截止：2026-07-08", context={"question": q})
+    assert seen["q"] == q
+    assert res.success and res.summary == "ok"
 
 
 # ---------------------------------------------------------------------------

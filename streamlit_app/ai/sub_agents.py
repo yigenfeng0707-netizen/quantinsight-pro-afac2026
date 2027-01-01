@@ -411,7 +411,10 @@ class AnalysisAgent:
                     # 尝试获取相关股票数据
                     from ai.data_grounder import DataGrounder
                     grounder = DataGrounder(self.cache, qi_db=self.qi_db)
-                    grounded = grounder.ground(task)
+                    # 时间接地开启时 task 末尾附有"数据截止日"等文本，接地取数只用原始问题，
+                    # 避免截止日被当成查询日期（QI-DL-040 601 题 CP 修复）
+                    ground_question = (context or {}).get("question") or task
+                    grounded = grounder.ground(ground_question)
                     analysis_context = grounded.get("context_text", "")
                     # 点查命中 -> 可验证引用
                     grounded_citations = [

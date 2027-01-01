@@ -213,7 +213,9 @@ class MainAgent:
 
             try:
                 agent = get_agent(agent_name, self.cache, self.llm_config, self.qi_db)
-                result = agent.execute(task_desc)
+                # 原始问题随 context 透传：子 Agent 的确定性接地只应解析用户问题里的
+                # 代码/日期，不能把时间接地追加的"数据截止日"当成查询日期（QI-DL-040）
+                result = agent.execute(task_desc, context={"question": question})
                 results[agent_name] = result
                 logger.info(f"Execute: {agent_name} -> success={result.success}")
             except Exception as e:

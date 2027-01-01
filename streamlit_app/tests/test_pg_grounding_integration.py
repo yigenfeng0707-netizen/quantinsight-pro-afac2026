@@ -133,6 +133,9 @@ def test_grounder_templates_parity_real_questions(lite_repo, pg_repo, tmp_path):
         code2, d0, d1 = conn.execute(
             "SELECT code, MIN(date), MAX(date) FROM stock_history WHERE close IS NOT NULL "
             "GROUP BY code HAVING COUNT(*) >= 60 ORDER BY code LIMIT 1").fetchone()
+        code3 = conn.execute(
+            "SELECT code FROM stock_history WHERE close IS NOT NULL "
+            "GROUP BY code HAVING COUNT(*) >= 60 ORDER BY code LIMIT 1 OFFSET 1").fetchone()[0]
         top_date = conn.execute(
             "SELECT date FROM stock_history WHERE pct_change IS NOT NULL "
             "GROUP BY date ORDER BY COUNT(*) DESC, date LIMIT 1").fetchone()[0]
@@ -146,6 +149,9 @@ def test_grounder_templates_parity_real_questions(lite_repo, pg_repo, tmp_path):
             "T1": mod._ground_point_queries(f"{code} 在 {date} 的收盘价是多少？"),
             "T1_latest": mod._ground_point_queries(f"{code} 最新价"),
             "T2": mod._ground_computed_queries(f"{code2} 从 {d0} 到 {d1} 的区间涨跌幅"),
+            "T3": mod._ground_computed_queries(
+                f"{d0} 至 {d1} 区间，{code2} 与 {code3} 的区间涨跌幅之差是多少个百分点"
+                f"（{code2} 减 {code3}）？"),
             "T4": mod._ground_computed_queries(f"{top_date} 涨幅最高的 20 只"),
             "T5": mod._ground_computed_queries(
                 f"在 {win[0]} 至 {win[-1]} 区间内，区间涨幅排名前 1 的标的中，"
@@ -176,6 +182,7 @@ def test_grounder_templates_parity_real_questions(lite_repo, pg_repo, tmp_path):
     assert out_lite["T1"] and out_lite["T1"] == out_pg["T1"]
     assert out_lite["T1_latest"] == out_pg["T1_latest"]
     assert out_lite["T2"] and out_lite["T2"] == out_pg["T2"]
+    assert out_lite["T3"] and out_lite["T3"] == out_pg["T3"]
     assert out_lite["T4"] and out_lite["T4"] == out_pg["T4"]
     assert out_lite["T5"] and out_lite["T5"] == out_pg["T5"]
     assert out_lite["T10"] and out_lite["T10"] == out_pg["T10"]
