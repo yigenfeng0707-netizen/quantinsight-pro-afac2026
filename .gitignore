@@ -223,6 +223,8 @@ _local_shots/
 _healthcheck/
 *.db-shm
 *.db-wal
+# 渲染路径 Parquet 缓存（QI-DL-023，features/parquet_cache.py 按需生成，派生文件不入仓）
+streamlit_app/data/cache/
 
 # 线上后台查询脚本（含 admin 密码，仅本地）
 check_trial_usage.mjs

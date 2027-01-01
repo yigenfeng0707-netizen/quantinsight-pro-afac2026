@@ -17,6 +17,8 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from features.parquet_cache import get_stock_history_df
+
 logger = logging.getLogger(__name__)
 
 # 特征 → 数据来源（生产透明度：写进模型 metadata）
@@ -126,9 +128,12 @@ def build_feature_matrix(db, min_history: int = 120,
                          asof: Optional[str] = None) -> pd.DataFrame:
     """构建 (code, date) 级特征矩阵 + 前向 20 日收益标签。"""
     conn = db._get_conn()
-    hist = pd.read_sql(
-        "SELECT code, date, close, volume, turnover FROM stock_history "
-        "WHERE close IS NOT NULL ORDER BY code, date", conn)
+    # QI-DL-023：全表走 Parquet 缓存（缺失/过期自动回退 SQLite），再按原 SQL 做
+    # `WHERE close IS NOT NULL` 过滤与列投影，结果与改造前 read_sql 完全一致
+    hist = get_stock_history_df(db)
+    hist = hist.loc[hist["close"].notna(),
+                    ["code", "date", "close", "volume", "turnover"]] \
+        .reset_index(drop=True)
     if asof:
         hist = hist[hist["date"] <= asof]
     if hist.empty:

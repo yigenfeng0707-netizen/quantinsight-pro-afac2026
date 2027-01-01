@@ -38,9 +38,10 @@ MODULES = [
 
 def run_pytest() -> dict:
     # tests/：QI-DL-011/012 启动顺序、持久化快照、懒实例化、prepare_db / probe_env（conftest 注入 sys.path）
+    # test_parquet_cache.py：QI-DL-023 渲染路径 Parquet 缓存（往返一致性 / 新鲜度 / 损坏回退 / 并发）
     r = subprocess.run(
         [sys.executable, "-m", "pytest", "test_backtest_engine.py", "test_data_pipeline.py",
-         "tests", "-q", "--tb=no"],
+         "test_parquet_cache.py", "tests", "-q", "--tb=no"],
         cwd=APP,
         capture_output=True,
         text=True,
