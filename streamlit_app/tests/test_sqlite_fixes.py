@@ -111,7 +111,9 @@ def test_get_freshness_parses_all_three_ts_formats(qi_db):
     for t in ("t_space", "t_iso", "t_iso_us"):
         f = qi_db.get_freshness(t)
         assert f["row_count"] == 7 and isinstance(f["age_minutes"], float)   # ISO-T 不再静默 None
-    assert abs(qi_db.get_freshness("t_iso")["age_minutes"] - qi_db.get_freshness("t_space")["age_minutes"]) < 1e-6
+    # 容差 60ms：两次调用各取一次 datetime.now()，get_freshness 自 QI-DL-032 走仓库（NullPool 每次开新连接，~2ms），
+    # 不再是旧的线程缓存连接——容差须覆盖每调用延迟，但仍远小于"同一时刻"的任何真实偏差
+    assert abs(qi_db.get_freshness("t_iso")["age_minutes"] - qi_db.get_freshness("t_space")["age_minutes"]) < 1e-3
     assert qi_db.get_freshness("nope")["age_minutes"] is None
     with qi_db.transaction() as c:
         c.execute("INSERT INTO data_meta(table_name,last_updated,row_count,source) VALUES ('bad','garbage',1,'x') "

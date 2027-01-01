@@ -34,13 +34,14 @@ LAYER = "features/sqlite_data_layer.py"
 SKIP_DIRS = {".venv", "node_modules", "__pycache__", "data", "models", ".git"}
 SKIP_PREFIXES = ("db/", "tests/")
 
-# 2027-01-01 基线（c6dfbb0 之后，Phase 0 第三波起点）
+# 2027-01-01 基线（c6dfbb0 之后，Phase 0 第三波起点）；同日 QI-DL-032 收紧：sqlite_data_layer.py 的
+# read_sql 12→0 / to_sql 4→0（全部抽到 db.repo.*），sqlite3 7→6
 BASELINE = {
     "ai/data_grounder.py": {"read_sql": 1},
     "auth/database.py": {"sqlite3": 5},
     "features/parquet_cache.py": {"sqlite3": 10, "read_sql": 3},
     "features/persistence.py": {"sqlite3": 8},
-    "features/sqlite_data_layer.py": {"sqlite3": 7, "_get_conn": 1, "read_sql": 12, "to_sql": 4},
+    "features/sqlite_data_layer.py": {"sqlite3": 6, "_get_conn": 1},
     "ml/features.py": {"read_sql": 1},
     # 10 → 13（QI-DL-010 探针 v3 的 E4/E5）：测的正是 persistence.py 的裸 backup()（源只读 + 目标两个连接）
     # 与 integrity_check（一个连接）在持久卷上的耗时；探针须零应用 import、不加 PRAGMA，故不能改走 db/
