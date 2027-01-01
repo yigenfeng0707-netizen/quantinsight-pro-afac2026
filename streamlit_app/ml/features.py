@@ -73,14 +73,16 @@ def _technical_factors(hist: pd.DataFrame) -> pd.DataFrame:
     return hist
 
 
-def _financial_factors(hist: pd.DataFrame, conn) -> pd.DataFrame:
+def _financial_factors(hist: pd.DataFrame, db) -> pd.DataFrame:
     """财务因子：披露时点对齐（merge_asof 防前视）。缺失列补 NaN。"""
     out_cols = ["Revenue_Growth", "NetProfit_Growth", "Gross_Margin"]
     for c in out_cols:
         hist[c] = np.nan
     try:
-        fin = pd.read_sql(
-            "SELECT code, period, metric_key, value FROM financials", conn)
+        # QI-DL-019：只读连接按操作开关（不再借用已弃用的 _get_conn 线程本地长连接）
+        with db.connection(read_only=True) as conn:
+            fin = pd.read_sql(
+                "SELECT code, period, metric_key, value FROM financials", conn)
     except Exception as e:
         logger.warning("financials 读取失败: %s", e)
         return hist
@@ -127,7 +129,6 @@ def _financial_factors(hist: pd.DataFrame, conn) -> pd.DataFrame:
 def build_feature_matrix(db, min_history: int = 120,
                          asof: Optional[str] = None) -> pd.DataFrame:
     """构建 (code, date) 级特征矩阵 + 前向 20 日收益标签。"""
-    conn = db._get_conn()
     # QI-DL-023：全表走 Parquet 缓存（缺失/过期自动回退 SQLite），再按原 SQL 做
     # `WHERE close IS NOT NULL` 过滤与列投影，结果与改造前 read_sql 完全一致
     hist = get_stock_history_df(db)
@@ -140,7 +141,7 @@ def build_feature_matrix(db, min_history: int = 120,
         return pd.DataFrame(columns=["code", "date"] + FEATURE_COLS + [LABEL_COL])
 
     hist = _technical_factors(hist)
-    hist = _financial_factors(hist, conn)
+    hist = _financial_factors(hist, db)
     # 不可得因子建空列（训练侧中位数填充），保证 FEATURE_COLS 全在
     for c in FEATURE_COLS:
         if c not in hist.columns:

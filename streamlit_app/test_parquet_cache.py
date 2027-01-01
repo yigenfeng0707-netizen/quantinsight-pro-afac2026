@@ -33,6 +33,7 @@ import sys
 import threading
 import time
 import warnings
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -69,9 +70,11 @@ META_LAST_UPDATED = "2025-03-01 00:00:00"
 # ============================================================================
 
 class _FakeDB:
-    """与 QIDataDB 相同的鸭子接口（_get_conn / _db_path），但可指向任意库文件。
+    """与 QIDataDB 相同的鸭子接口（connection / _db_path），但可指向任意库文件。
 
     QIDataDB 是进程级单例，测试里直接实例化会污染全局状态，故用本类替代。
+    QI-DL-019 后 parquet_cache 经 ``connection()`` 读（委托 db.session，每次开关连接）；
+    ``_get_conn()`` 仅保留给测试自身做"改造前 read_sql"对照。
     """
 
     def __init__(self, path):
@@ -79,6 +82,13 @@ class _FakeDB:
         self._local = threading.local()
         self._all_conns = []
         self._lock = threading.Lock()
+
+    def connection(self, *, write=False, read_only=False, timeout_ms=None, stmt_budget_ms=None):
+        from db.config import DBSettings
+        from db.session import connection as _session_connection
+        return _session_connection(path=self._db_path, settings=DBSettings(), write=write,
+                                   read_only=read_only, timeout_ms=timeout_ms,
+                                   stmt_budget_ms=stmt_budget_ms)
 
     def _get_conn(self):
         conn = getattr(self._local, "conn", None)
@@ -527,10 +537,15 @@ class _NonSqliteConn:
 
 
 def test_non_sqlite_backend_bypass(synthetic_db, cache_dir):
-    """db._get_conn() 返回非 sqlite3 连接 → 缓存不介入，直接 read_sql，结果一致。"""
+    """db.connection() 返回非 sqlite3 连接 → 缓存不介入，直接 read_sql，结果一致。"""
     db = synthetic_db
     expected = pd.read_sql(pc.SOURCE_QUERY, db._get_conn())
-    db._get_conn = lambda: _NonSqliteConn(sqlite3.connect(str(db._db_path)))
+
+    @contextmanager
+    def _pg_like(*, write=False, read_only=False, timeout_ms=None, stmt_budget_ms=None):
+        yield _NonSqliteConn(sqlite3.connect(str(db._db_path)))
+
+    db.connection = _pg_like
     with warnings.catch_warnings():
         # pandas 对非 sqlite3 的 DBAPI 连接会发 UserWarning（仅提示，功能正常）
         warnings.simplefilter("ignore", UserWarning)

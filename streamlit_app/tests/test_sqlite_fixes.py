@@ -506,18 +506,18 @@ def test_qi_db_survives_bad_backend_env(tmp_path, monkeypatch, caplog):
 
 
 # ----------------------------------------------------------------------------
-# QI-DL-019：非 ml 调用点收口回归守卫
+# QI-DL-019：非 ml 调用点收口回归守卫（第三波收口后 ml 与 parquet_cache 亦已清零）
 # ----------------------------------------------------------------------------
 
-def test_no_direct_get_conn_outside_sqlite_layer_and_ml():
-    """外部模块不得再直接拿线程本地连接：只允许 sqlite_data_layer.py 自身（定义）与 ml 目录（暂留）。
-    测试脚本（tests/、test_*.py、_test_*.py）与他人的 features/parquet_cache.py 不在本守卫范围。"""
+def test_no_direct_get_conn_outside_sqlite_layer():
+    """外部模块不得再直接拿线程本地连接：只允许 sqlite_data_layer.py 自身（定义处）与 db/。
+    测试脚本（tests/、test_*.py、_test_*.py）不在本守卫范围；ml/ 与 parquet_cache 已于第三波收口。"""
     offenders = []
     for p in APP_DIR.rglob("*.py"):
         rel = p.relative_to(APP_DIR).as_posix()
         name = p.name
-        if rel.startswith(("ml/", "db/", "tests/", "node_modules/", ".venv/")) \
-                or name.startswith(("test_", "_test_")) or rel == "features/parquet_cache.py":
+        if rel.startswith(("db/", "tests/", "node_modules/", ".venv/")) \
+                or name.startswith(("test_", "_test_")):
             continue
         if rel == "features/sqlite_data_layer.py":
             continue
@@ -533,6 +533,8 @@ def test_migrated_call_sites_use_read_only_connections():
         ("refresh_data.py", "with db.connection(read_only=True) as conn:"),
         ("_backfill_zz500_em.py", "with db.connection(read_only=True) as conn:"),
         ("ai/data_grounder.py", "with self.qi_db.connection(read_only=True) as conn:"),
+        ("features/parquet_cache.py", "open_conn(read_only=True, stmt_budget_ms=stmt_budget_ms)"),
+        ("ml/features.py", "with db.connection(read_only=True) as conn:"),
     ]:
         src = (APP_DIR / rel).read_text(encoding="utf-8")
         assert needle in src, rel

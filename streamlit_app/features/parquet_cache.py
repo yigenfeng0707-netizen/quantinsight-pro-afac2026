@@ -32,6 +32,13 @@ sqlite3 → pandas 逐值物化，本机实测中位数约 2.3s；Parquet(zstd) 
     重新生成，反而比直读更慢）；
   - ``db`` 不是 SQLite 连接（未来换 PG 后端）→ 直接 ``read_sql``，缓存静默。
 
+连接（QI-DL-019）：``db`` 是 ``QIDataDB`` 时一律走 ``db.connection(read_only=True)``
+（``mode=ro`` + ``query_only``，每次操作开关、退出即 close），不再借用线程本地长连接
+（已弃用的 ``_get_conn``）；``db=None`` 时自行只读打开。全表物化是已知有界的分析读
+（19.4 万行本机 ~2s，容器冷页缓存更慢），单独放宽语句预算
+``REBUILD_STMT_BUDGET_MS``——否则默认读预算（``QI_STMT_READ_MS`` 5s）在慢机器上会把
+重建打断成 ``OperationalError: interrupted``；命中路径只读 ``data_meta`` 一行，沿用默认预算。
+
 线程安全：生成由模块级 ``threading.Lock`` 串行化（single-flight，避免多会话同时
 重算）；命中路径不加锁，依靠原子替换拿到完整文件。Windows 下目标文件被读端
 短暂占用会让 ``os.replace`` 抛 PermissionError，写入端做短暂重试。
@@ -90,6 +97,8 @@ PARQUET_COMPRESSION = "zstd"
 SOURCE_QUERY = f"SELECT * FROM {TABLE_NAME} ORDER BY code, date"
 # 新鲜度指纹：只读一行
 META_QUERY = "SELECT row_count, last_updated FROM data_meta WHERE table_name = ?"
+# 全表物化（_rebuild）的语句预算：已知有界的分析读，比默认读预算（QI_STMT_READ_MS 5s）宽
+REBUILD_STMT_BUDGET_MS = 30_000
 
 _GENERATION_LOCK = threading.Lock()
 _WARNED: set = set()
@@ -144,15 +153,18 @@ def _open_readonly(path: Path) -> sqlite3.Connection:
 
 
 @contextmanager
-def _read_conn(db) -> Iterator[object]:
+def _read_conn(db, *, stmt_budget_ms: Optional[int] = None) -> Iterator[object]:
     """产出一个读连接（类型由调用方用 ``isinstance(conn, sqlite3.Connection)`` 判断）。
 
-    ``db`` 提供 ``_get_conn()`` 时复用它（与改造前 ``read_sql`` 用的是同一个连接）；
+    ``db`` 提供 ``connection()``（``QIDataDB``，QI-DL-019）→ ``db.connection(read_only=True)``：
+    每次操作开关、``mode=ro`` + ``query_only``、退出即 close；
     ``db=None`` 时用只读连接打开 ``_resolve_db_path()``，退出时关闭。
+    ``stmt_budget_ms`` 仅由全表物化（``_rebuild``）放宽；``None`` → 沿用默认读预算。
     """
-    get_conn = getattr(db, "_get_conn", None)
-    if callable(get_conn):
-        yield get_conn()
+    open_conn = getattr(db, "connection", None)
+    if callable(open_conn):
+        with open_conn(read_only=True, stmt_budget_ms=stmt_budget_ms) as conn:
+            yield conn
         return
     conn = _open_readonly(_source_db_path(db))
     try:
@@ -355,7 +367,7 @@ def _rebuild(db, pq_path: Path, meta_path: Path, *, write_cache: bool) -> pd.Dat
     sidecar 记录的是旧指纹，下一次调用必然判定过期并重建（自愈），不会把
     「新数据 + 旧指纹」的组合误判为新鲜。
     """
-    with _read_conn(db) as conn:
+    with _read_conn(db, stmt_budget_ms=REBUILD_STMT_BUDGET_MS) as conn:
         if not isinstance(conn, sqlite3.Connection):
             # 非 SQLite 后端：直接 read_sql（标准 SQL），缓存不介入
             return pd.read_sql(SOURCE_QUERY, conn)
@@ -371,7 +383,7 @@ def get_stock_history_df(db=None, *, refresh: bool = False) -> pd.DataFrame:
     列序、行序（ORDER BY code, date）、dtype、RangeIndex 完全一致。
 
     Args:
-        db: ``QIDataDB`` 实例（复用 ``db._get_conn()`` 与 ``db._db_path``）；
+        db: ``QIDataDB`` 实例（经 ``db.connection(read_only=True)`` 读、``db._db_path`` 做指纹）；
             ``None`` 时用只读连接打开 ``_resolve_db_path()``。
         refresh: ``True`` 跳过命中判定，强制重建并回写缓存。
 

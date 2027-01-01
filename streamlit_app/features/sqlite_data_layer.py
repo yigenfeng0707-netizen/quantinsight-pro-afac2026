@@ -346,11 +346,12 @@ class QIDataDB:
     # ------------------------------------------------------------------
 
     def connection(self, *, write: bool = False, read_only: bool = False,
-                   timeout_ms: Optional[int] = None):
+                   timeout_ms: Optional[int] = None, stmt_budget_ms: Optional[int] = None):
         """按操作开关的连接（QI-DL-015 / 019）：委托 ``db.session.connection``。
 
         每次打开新连接并设 PRAGMA（WAL / synchronous=NORMAL / busy_timeout / **foreign_keys=ON**，
         read_only 时 ``mode=ro`` + ``query_only``），退出时 commit/rollback 并 **close**。
+        ``stmt_budget_ms`` 仅供已知有界的分析读放宽语句预算（如 Parquet 缓存全表物化）。
 
         用法::
 
@@ -360,7 +361,8 @@ class QIDataDB:
                 conn.execute(...)
         """
         return _session_connection(path=self._db_path, settings=self._settings, write=write,
-                                   read_only=read_only, timeout_ms=timeout_ms)
+                                   read_only=read_only, timeout_ms=timeout_ms,
+                                   stmt_budget_ms=stmt_budget_ms)
 
     def transaction(self, *, timeout_ms: Optional[int] = None):
         """单个写事务：``connection(write=True)`` 的别名语义。"""
