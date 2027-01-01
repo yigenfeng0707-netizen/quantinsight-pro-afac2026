@@ -38,6 +38,7 @@ import pandas as pd
 from db.config import BACKEND_SQLITE, DBSettings
 from db.engine import Engine
 from db.repo.fundamentals import FundamentalsRepository
+from db.repo.market_data import MarketDataRepository
 from db.repo.meta import UPSERT_META_SQL, MetaRepository, meta_params
 from db.repo.predictions import PREDLOG_UNIQUE_INDEX, PredictionsRepository
 from db.session import connection as _session_connection
@@ -347,6 +348,7 @@ class QIDataDB:
         self._meta = MetaRepository(engine=self._engine)
         self._predictions = PredictionsRepository(engine=self._engine)
         self._fundamentals = FundamentalsRepository(engine=self._engine)
+        self._market = MarketDataRepository(engine=self._engine)
         self._init_db()
 
     # ------------------------------------------------------------------
@@ -489,275 +491,59 @@ class QIDataDB:
     # ==================================================================
 
     def get_stock_spot(self) -> Optional[pd.DataFrame]:
-        """读取全A股实时行情缓存
-
-        Returns:
-            DataFrame 或 None (数据为空时返回 None)
-
-        V3.13: 移除表级新鲜度检查, 避免数据过期后所有功能都不可用
-        """
-        conn = self._thread_conn()
-        try:
-            df = pd.read_sql("SELECT * FROM stock_spot ORDER BY total_mv DESC", conn)
-        except Exception as e:
-            logger.warning("读取 stock_spot 失败: %s", e)
-            return None
-
-        if df.empty:
-            return None
-        return df
+        """读取全A股实时行情缓存（门面 → ``MarketDataRepository``）。DataFrame 或 None（V3.13 起不做表级新鲜度检查）"""
+        return self._market.get_stock_spot()
 
     def get_stock_history(self, code: str, days: int = 365) -> Optional[pd.DataFrame]:
-        """读取个股历史行情
-
-        Args:
-            code: 股票代码 (如 600519)
-            days: 回溯天数
-
-        Returns:
-            DataFrame 或 None
-        """
-        # V3.11: 移除表级新鲜度检查, 改为按 code 检查数据是否存在
-        # 如果表中有该股票的数据就直接返回, 不再因整表过期而返回 None
-        start_date = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-        conn = self._thread_conn()
-        try:
-            df = pd.read_sql(
-                "SELECT * FROM stock_history WHERE code = ? AND date >= ? ORDER BY date",
-                conn,
-                params=(code, start_date),
-            )
-        except Exception as e:
-            logger.warning("读取 stock_history 失败 (%s): %s", code, e)
-            return None
-
-        if df.empty:
-            return None
-        return df
+        """读取个股历史行情（门面 → ``MarketDataRepository``）；DataFrame 或 None"""
+        return self._market.get_stock_history(code, days)
 
     def get_history_stats(self) -> dict:
-        """历史 K 线库统计 (HS300/ZZ500 等本地缓存)"""
-        conn = self._thread_conn()
-        try:
-            stock_count = conn.execute(
-                "SELECT COUNT(DISTINCT code) FROM stock_history"
-            ).fetchone()[0]
-            bar_count = conn.execute(
-                "SELECT COUNT(*) FROM stock_history"
-            ).fetchone()[0]
-            meta = conn.execute(
-                "SELECT last_updated, source FROM data_meta WHERE table_name = 'stock_history'"
-            ).fetchone()
-            return {
-                "stock_count": int(stock_count or 0),
-                "bar_count": int(bar_count or 0),
-                "last_updated": meta[0] if meta else None,
-                "source": meta[1] if meta else "qveris",
-            }
-        except Exception as e:
-            logger.warning("get_history_stats 失败: %s", e)
-            return {"stock_count": 0, "bar_count": 0, "last_updated": None, "source": None}
+        """历史 K 线库统计（门面 → ``MarketDataRepository``）"""
+        return self._market.get_history_stats()
 
     def history_has_code(self, code: str) -> bool:
-        conn = self._thread_conn()
-        row = conn.execute(
-            "SELECT 1 FROM stock_history WHERE code = ? LIMIT 1",
-            (str(code).strip(),),
-        ).fetchone()
-        return row is not None
+        return self._market.history_has_code(code)
 
     def get_spot_from_history_latest(self) -> Optional[pd.DataFrame]:
-        """用每只股票的最新一根 K 线构造行情快照 (stock_spot 为空时的 UI 兜底)"""
-        conn = self._thread_conn()
-        try:
-            df = pd.read_sql(
-                """
-                SELECT h.code, h.close AS latest_price, h.pct_change AS change_pct,
-                       h.volume, h.amount, h.turnover AS turnover_rate, h.date AS updated_at
-                FROM stock_history h
-                INNER JOIN (
-                    SELECT code, MAX(date) AS max_date FROM stock_history GROUP BY code
-                ) t ON h.code = t.code AND h.date = t.max_date
-                ORDER BY h.code
-                """,
-                conn,
-            )
-        except Exception as e:
-            logger.warning("get_spot_from_history_latest 失败: %s", e)
-            return None
-        if df is None or df.empty:
-            return None
-        df["name"] = df["code"]
-        return df
+        """用每只股票的最新一根 K 线构造行情快照（stock_spot 为空时的 UI 兜底；门面 → ``MarketDataRepository``）"""
+        return self._market.get_spot_from_history_latest()
 
     def get_stock_profile(self, code: str) -> Optional[dict]:
         """读取个股基本信息（门面 → ``FundamentalsRepository.get_profile``）。dict 或 None"""
         return self._fundamentals.get_profile(code)
 
     def get_northbound_flow(self, days: int = 30) -> Optional[pd.DataFrame]:
-        """读取北向资金数据
-
-        Args:
-            days: 回溯天数
-
-        Returns:
-            DataFrame 或 None
-        """
-        start_date = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-        conn = self._thread_conn()
-        try:
-            df = pd.read_sql(
-                "SELECT * FROM northbound_flow WHERE date >= ? ORDER BY date",
-                conn,
-                params=(start_date,),
-            )
-        except Exception as e:
-            logger.warning("读取 northbound_flow 失败: %s", e)
-            return None
-
-        if df.empty:
-            return None
-        return df
+        """读取北向资金数据（门面 → ``MarketDataRepository``）；DataFrame 或 None"""
+        return self._market.get_northbound_flow(days)
 
     def get_sector_flow(self) -> Optional[pd.DataFrame]:
-        """读取板块资金流数据
-
-        Returns:
-            DataFrame 或 None
-        """
-        conn = self._thread_conn()
-        try:
-            df = pd.read_sql(
-                "SELECT * FROM sector_flow ORDER BY date DESC, net_flow ASC",
-                conn,
-            )
-        except Exception as e:
-            logger.warning("读取 sector_flow 失败: %s", e)
-            return None
-
-        if df.empty:
-            return None
-        return df
+        """读取板块资金流数据（门面 → ``MarketDataRepository``）；DataFrame 或 None"""
+        return self._market.get_sector_flow()
 
     def get_macro_indices(self) -> Optional[dict]:
-        """读取宏观指数数据
-
-        Returns:
-            {indicator_name: {date: value, ...}, ...} 或 None
-        """
-        conn = self._thread_conn()
-        try:
-            rows = conn.execute(
-                "SELECT date, indicator_name, value FROM macro_indices ORDER BY date"
-            ).fetchall()
-        except Exception as e:
-            logger.warning("读取 macro_indices 失败: %s", e)
-            return None
-
-        if not rows:
-            return None
-
-        result: dict = {}
-        for row in rows:
-            name = row["indicator_name"]
-            if name not in result:
-                result[name] = {}
-            result[name][row["date"]] = row["value"]
-        return result
+        """读取宏观指数数据（门面 → ``MarketDataRepository``）：{indicator_name: {date: value, ...}, ...} 或 None"""
+        return self._market.get_macro_indices()
 
     def get_fund_flow(self) -> Optional[dict]:
-        """读取资金流向数据
-
-        Returns:
-            {date: {main_flow, retail_flow, north_flow}, ...} 或 None
-        """
-        conn = self._thread_conn()
-        try:
-            rows = conn.execute(
-                "SELECT date, main_flow, retail_flow, north_flow FROM fund_flow ORDER BY date"
-            ).fetchall()
-        except Exception as e:
-            logger.warning("读取 fund_flow 失败: %s", e)
-            return None
-
-        if not rows:
-            return None
-
-        result: dict = {}
-        for row in rows:
-            result[row["date"]] = {
-                "main_flow": row["main_flow"],
-                "retail_flow": row["retail_flow"],
-                "north_flow": row["north_flow"],
-            }
-        return result
+        """读取资金流向数据（门面 → ``MarketDataRepository``）：{date: {main_flow, retail_flow, north_flow}, ...} 或 None"""
+        return self._market.get_fund_flow()
 
     def get_concept_board(self) -> Optional[pd.DataFrame]:
-        """读取最新概念板块缓存"""
-        conn = self._thread_conn()
-        try:
-            df = pd.read_sql(
-                "SELECT * FROM concept_board WHERE date = (SELECT MAX(date) FROM concept_board) "
-                "ORDER BY change_pct DESC",
-                conn,
-            )
-        except Exception as e:
-            logger.warning("读取 concept_board 失败: %s", e)
-            return None
-        if df.empty:
-            return None
-        return df
+        """读取最新概念板块缓存（门面 → ``MarketDataRepository``）"""
+        return self._market.get_concept_board()
 
     def get_market_breadth(self) -> Optional[dict]:
-        """读取最新市场宽度统计"""
-        conn = self._thread_conn()
-        try:
-            row = conn.execute(
-                "SELECT * FROM market_breadth ORDER BY date DESC LIMIT 1"
-            ).fetchone()
-        except Exception as e:
-            logger.warning("读取 market_breadth 失败: %s", e)
-            return None
-        if row is None:
-            return None
-        return dict(row)
+        """读取最新市场宽度统计（门面 → ``MarketDataRepository``）"""
+        return self._market.get_market_breadth()
 
     def get_macro_snapshot(self) -> Optional[dict]:
-        """读取宏观快照 JSON"""
-        conn = self._thread_conn()
-        try:
-            row = conn.execute(
-                "SELECT data_json FROM macro_snapshot ORDER BY date DESC LIMIT 1"
-            ).fetchone()
-        except Exception as e:
-            logger.warning("读取 macro_snapshot 失败: %s", e)
-            return None
-        if row is None:
-            return None
-        try:
-            return json.loads(row["data_json"])
-        except (json.JSONDecodeError, KeyError):
-            return None
+        """读取宏观快照 JSON（门面 → ``MarketDataRepository``）"""
+        return self._market.get_macro_snapshot()
 
     def get_margin_trading(self) -> Optional[pd.DataFrame]:
-        """读取融资融券数据
-
-        Returns:
-            DataFrame 或 None
-        """
-        conn = self._thread_conn()
-        try:
-            df = pd.read_sql(
-                "SELECT * FROM margin_trading ORDER BY date",
-                conn,
-            )
-        except Exception as e:
-            logger.warning("读取 margin_trading 失败: %s", e)
-            return None
-
-        if df.empty:
-            return None
-        return df
+        """读取融资融券数据（门面 → ``MarketDataRepository``）；DataFrame 或 None"""
+        return self._market.get_margin_trading()
 
     def get_freshness(self, table_name: str) -> dict:
         """查询数据新鲜度（门面 → ``MetaRepository.get_freshness``，QI-DL-032）
