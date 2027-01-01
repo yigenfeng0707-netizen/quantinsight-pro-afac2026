@@ -100,14 +100,14 @@ jobs:
           else
             echo "::warning::LLM_API_KEY / LONGCAT_API_KEY 均未配置，AI 问答将为 Mock 模式"
           fi
-          echo '--- 检查 qi_data.db ---'
-          ls -lh studio/data/qi_data.db 2>/dev/null || echo 'WARNING: qi_data.db not found!'
-          if [ -f studio/data/qi_data.db ]; then
-            SIZE=$(stat -c%s studio/data/qi_data.db 2>/dev/null || wc -c < studio/data/qi_data.db)
+          echo '--- 检查 qi_data_db.gz ---'
+          ls -lh studio/data/qi_data_db.gz 2>/dev/null || echo 'WARNING: qi_data_db.gz not found!'
+          if [ -f studio/data/qi_data_db.gz ]; then
+            SIZE=$(stat -c%s studio/data/qi_data_db.gz 2>/dev/null || wc -c < studio/data/qi_data_db.gz)
             if [ "$SIZE" -lt 1000000 ]; then
-              echo "WARNING: qi_data.db is only $SIZE bytes (LFS pointer?)"
+              echo "WARNING: qi_data_db.gz is only $SIZE bytes (LFS pointer?)"
             else
-              echo "qi_data.db OK: $SIZE bytes"
+              echo "qi_data_db.gz OK: $SIZE bytes"
             fi
           fi
           echo "--- payload ---"
