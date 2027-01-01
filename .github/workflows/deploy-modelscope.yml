@@ -304,11 +304,16 @@ jobs:
                   return ""
               return walk(d)
           run_txt = text_of("run.json")
-          probe = [ln for ln in run_txt.splitlines() if "[probe_env]" in ln or "[entrypoint]" in ln]
+          # [prepare_db] 的 restore 行是 E6（快照跨重建还原）的直接证据，一并纳入（2027-01-01 起）
+          probe = [ln for ln in run_txt.splitlines()
+                   if any(k in ln for k in ("[probe_env]", "[entrypoint]", "[prepare_db]"))]
           (out / "probe_lines.txt").write_text("\n".join(probe) + "\n", encoding="utf-8")
-          print(f"=== probe/entrypoint lines: {len(probe)} (run log lines: {len(run_txt.splitlines())}) ===")
-          for ln in probe[-8:]:
-              print(ln[:2400])
+          print(f"=== probe/entrypoint/prepare_db lines: {len(probe)} (run log lines: {len(run_txt.splitlines())}) ===")
+          prep = [ln for ln in probe if "[prepare_db]" in ln]
+          for ln in prep[-12:]:
+              print("PREPARE_DB_LINE " + ln[:1200])
+          for ln in probe[-6:]:
+              print(ln[:12000])
           for ln in reversed(probe):
               if '"probe_version"' in ln and "[probe_env] " in ln:
                   j = json.loads(ln.split("[probe_env] ", 1)[1])
@@ -322,6 +327,8 @@ jobs:
                   print("PROBE_E2 " + json.dumps(j.get("E2"), ensure_ascii=False)[:800])
                   print("PROBE_E3 " + json.dumps(j.get("E3"), ensure_ascii=False)[:600])
                   print("PROBE_E9 " + json.dumps(j.get("E9"), ensure_ascii=False)[:600])
+                  print("PROBE_SNAP " + json.dumps(j.get("snap"), ensure_ascii=False))
+                  print("PROBE_HOST " + str(j.get("hostname")))
                   break
           build_txt = text_of("build.json")
           if build_txt:

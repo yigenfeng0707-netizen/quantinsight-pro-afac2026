@@ -58,7 +58,7 @@ _IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 DOWNLOAD_URL = "https://speed.cloudflare.com/__down?bytes={n}"
 TCP_TARGETS = {"tcp_8.8.8.8:53": ("8.8.8.8", 53), "tcp_1.1.1.1:80": ("1.1.1.1", 80)}
 
-PROBE_VERSION = 4
+PROBE_VERSION = 5
 # 回报的 QI_* 运行开关白名单——只放非敏感 flag，证明 Studio 明文变量真的注入了容器；
 # 任何密钥类变量都不得加入
 QI_FLAG_KEYS = ("QI_PERSIST", "QI_SNAP_DIR", "QI_SNAP_INTERVAL", "QI_SNAP_INCLUDE_QI",
@@ -589,6 +589,43 @@ def probe_e4_e5(base: Path, data_dir: Optional[Path] = None, out: Optional[dict]
 
 
 # ============================================================================
+# 快照 manifest 回报（QI-DL-012 / 022 E6 取证）
+# ============================================================================
+
+def probe_snapshots(base: Path) -> dict:
+    """只读 ``qi/snap/*.manifest.json``（纯 JSON，绝不在 ossfs 上打开 SQLite）。
+
+    回报每个快照的 ``snapshot_at`` / ``reason``（periodic / atexit / sigterm / manual）/ ``hostname`` /
+    ``users_rows`` / ``tables`` / ``sha256_12``，供 E6（注册→等周期→重建→登录）与 E7（末次快照）取证。
+    """
+    env_dir = os.environ.get("QI_SNAP_DIR", "").strip()
+    snap_dir = Path(env_dir) if env_dir else Path(base) / "qi" / "snap"
+    out: dict = {"dir": str(snap_dir), "count": 0, "manifests": {}}
+    if not snap_dir.is_dir():
+        out["skipped"] = "snap dir missing"
+        return out
+    for mf in sorted(snap_dir.glob("*.manifest.json")):
+        key = mf.name[: -len(".manifest.json")]
+        try:
+            m = json.loads(mf.read_text(encoding="utf-8"))
+            tables = m.get("tables") or {}
+            out["manifests"][m.get("name") or key] = {
+                "snapshot_at": m.get("snapshot_at"),
+                "reason": m.get("reason"),
+                "hostname": m.get("hostname"),
+                "started_at": m.get("started_at"),
+                "row_total": m.get("row_total"),
+                "users_rows": tables.get("users"),
+                "tables": tables,
+                "sha256_12": str(m.get("sha256") or "")[:12],
+            }
+        except Exception as e:
+            out["manifests"][key] = {"error": repr(e)}
+    out["count"] = len(out["manifests"])
+    return out
+
+
+# ============================================================================
 # 入口
 # ============================================================================
 
@@ -639,6 +676,7 @@ def main(argv=None) -> int:
             result["E4_E5"] = {"skipped": "base not writable"}
             result["E9"] = probe_e9()
 
+        result["snap"] = probe_snapshots(base)
         result["finished_at"] = _now_iso()
         result["elapsed_s"] = round(time.monotonic() - t0, 2)
         line = json.dumps(result, ensure_ascii=False, default=str)
