@@ -637,7 +637,7 @@ def refresh_to_sqlite(db_path: str = None, full: bool = False) -> dict:
     try:
         df_spot = fetch_stock_spot()
         if df_spot is not None and len(df_spot) > 0:
-            db.upsert_stock_spot(df_spot)
+            db.upsert_stock_spot(df_spot, source="eastmoney")
             results["stock_spot"] = True
             print(f"  ✅ stock_spot (东方财富): {len(df_spot)} rows")
         else:
@@ -647,7 +647,7 @@ def refresh_to_sqlite(db_path: str = None, full: bool = False) -> dict:
         try:
             df_spot = _baostock_fetch_spot()
             if df_spot is not None and len(df_spot) > 0:
-                db.upsert_stock_spot(df_spot)
+                db.upsert_stock_spot(df_spot, source="baostock")
                 results["stock_spot"] = True
                 print(f"  ✅ stock_spot (Baostock): {len(df_spot)} rows")
             else:

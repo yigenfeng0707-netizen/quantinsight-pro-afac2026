@@ -549,13 +549,14 @@ class QIDataDB:
     # Write 方法 (供 refresh_data.py 调用)
     # ==================================================================
 
-    def upsert_stock_spot(self, df: pd.DataFrame):
+    def upsert_stock_spot(self, df: pd.DataFrame, source: str = "akshare"):
         """批量写入全A股实时行情（**全量替换**；门面 → ``MarketDataRepository.upsert_stock_spot``；失败抛出）
 
         Args:
             df: 包含 akshare stock_zh_a_spot_em 原始列的 DataFrame
+            source: data_meta 来源标签（默认 akshare；eastmoney_direct 传 eastmoney / baostock）
         """
-        self._market.upsert_stock_spot(df)
+        self._market.upsert_stock_spot(df, source=source)
 
     def upsert_stock_spot_rows(self, df: pd.DataFrame, source: str = "qveris"):
         """按行 upsert 实时行情 (不清空全表), 供 QVeris 等重点标的增量更新（门面 → ``MarketDataRepository``）"""
