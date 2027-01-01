@@ -11,9 +11,11 @@ on:
     paths:
       - 'deploy/pg/**'
       - 'streamlit_app/db/**'
+      - 'streamlit_app/auth/database.py'
       - 'streamlit_app/tests/test_pg_repository_integration.py'
       - 'streamlit_app/tests/test_pg_pool_integration.py'
       - 'streamlit_app/tests/test_pg_audit_integration.py'
+      - 'streamlit_app/tests/test_pg_users_integration.py'
       - 'streamlit_app/data/qi_data.db'
       - 'streamlit_app/data/users.db'
       - '.github/workflows/db-gates.yml'
@@ -22,9 +24,11 @@ on:
     paths:
       - 'deploy/pg/**'
       - 'streamlit_app/db/**'
+      - 'streamlit_app/auth/database.py'
       - 'streamlit_app/tests/test_pg_repository_integration.py'
       - 'streamlit_app/tests/test_pg_pool_integration.py'
       - 'streamlit_app/tests/test_pg_audit_integration.py'
+      - 'streamlit_app/tests/test_pg_users_integration.py'
       - 'streamlit_app/data/qi_data.db'
       - 'streamlit_app/data/users.db'
       - '.github/workflows/db-gates.yml'
@@ -107,6 +111,7 @@ jobs:
           python -m pytest tests/test_pg_shadow_integration.py \
             tests/test_pg_repository_integration.py tests/test_dialect_shim.py \
             tests/test_pg_pool_integration.py tests/test_pg_audit_integration.py \
+            tests/test_pg_users_integration.py \
             -q -p no:cacheprovider --tb=short
 
       - name: Upload logs
