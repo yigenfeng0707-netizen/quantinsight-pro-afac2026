@@ -126,7 +126,7 @@ def test_runtime_document_store_pg_upsert_version_and_feature_roundtrip(monkeypa
         a = eng.parse_nl_alert("贵州茅台涨到1800元提醒")
         eng.add_alert(a)
         eng2 = AS.SmartAlertEngine()
-        assert len(eng2._alerts) == 1 and eng2._alerts[0].stock_name == "贵州茅台"
+        assert len(eng2._alerts) == 1 and eng2._alerts[0] == eng._alerts[0]  # 完整往返一致（不耦合解析器分词细节）
         eng2.remove_alert(a.alert_id)
         assert AS.SmartAlertEngine()._alerts == []
     finally:
