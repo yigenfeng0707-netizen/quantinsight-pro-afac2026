@@ -421,6 +421,27 @@ class DataGrounder:
                         "date": end,
                     })
 
+        # T3: 跨标的区间涨跌幅之差（A 减 B，百分点）
+        m = re.search(
+            r"(\d{4}-\d{1,2}-\d{1,2})\s*至\s*(\d{4}-\d{1,2}-\d{1,2})\s*区间[，,]\s*"
+            r"(\d{6})\s*与\s*(\d{6})\s*的区间涨跌幅之差",
+            question,
+        )
+        if m:
+            start, end, code_a, code_b = m.group(1), m.group(2), m.group(3), m.group(4)
+            rows_a = repo.range_rows(code_a, start, end)
+            rows_b = repo.range_rows(code_b, start, end)
+            if len(rows_a) >= 30 and len(rows_b) >= 30:
+                ret_a = (rows_a[-1][1] / rows_a[0][1] - 1) * 100
+                ret_b = (rows_b[-1][1] / rows_b[0][1] - 1) * 100
+                out.append({
+                    "answer": f"{round(ret_a - ret_b, 2)}",
+                    "description": (
+                        f"{code_a} − {code_b} {start}~{end} 区间涨跌幅之差（百分点）"
+                    ),
+                    "date": end,
+                })
+
         # T4: 当日涨幅 TOP N 筛选（涨幅并列时按 code 升序，SQLite/PG 次序一致）
         m = re.search(r"(\d{4}-\d{1,2}-\d{1,2})\s*涨幅最高的\s*(\d+)\s*只", question)
         if m:
