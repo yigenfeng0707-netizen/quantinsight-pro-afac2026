@@ -1,0 +1,36 @@
+# QuantInsight Pro · 本地 PostgreSQL 17（P1-local 开发库）
+# 用法见同目录 README.md。口令只放 .env（已 gitignore），本文件不含任何口令。
+name: qi-pg
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: qi-pg-local
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: qi                       # 01/02/03 脚本默认连接的库
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?请在 deploy/pg/.env 设置 POSTGRES_PASSWORD（可由 .env.example 复制）}"
+      TZ: Asia/Shanghai                     # 容器 OS 时区
+      PGTZ: Asia/Shanghai                   # 容器内 libpq/psql 的默认会话时区（库级 timezone 由 01_schema.sql 再设一次）
+    command:
+      - postgres
+      - -c
+      - timezone=Asia/Shanghai
+      - -c
+      - max_connections=50                  # 三个 LOGIN 角色连接上限之和 20+5+4=29，余量给管理连接
+      - -c
+      - shared_buffers=256MB
+    ports:
+      - "127.0.0.1:5433:5432"               # 仅本机回环；应用 DSN 用 127.0.0.1:5433
+    volumes:
+      - qi_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      # 走 TCP：初始化阶段的临时服务器只监听 unix socket，避免健康检查提前通过
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d qi"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
+volumes:
+  qi_pg_data:

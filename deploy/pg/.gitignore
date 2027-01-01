@@ -1,0 +1,10 @@
+# 本地口令（真实 .env 由 .env.example 复制而来，禁止提交）
+.env
+
+# Python 缓存：gen_verify.py / 04_reconcile.py 通过 importlib 加载 02_migrate.py 时生成
+__pycache__/
+*.pyc
+
+# 本地运行产物（含本机路径），样例见 examples/
+/migrate_manifest*.json
+*.log

@@ -1,0 +1,130 @@
+{
+  "started_at": "2027-01-01T01:39:32.838567+08:00",
+  "sources": {
+    "qi": {
+      "path": "C:\\Users\\52637\\AppData\\Local\\Temp\\qi_pgtest\\dbsnap\\qi_data.db",
+      "snapshot_sha256": "0fce0d6ba464e86534135031c638599d200e2223aa3e2dfe4587a04474092a3c",
+      "bytes": 23678976
+    },
+    "users": {
+      "path": "C:\\Users\\52637\\AppData\\Local\\Temp\\qi_pgtest\\dbsnap\\users.db",
+      "snapshot_sha256": "d295aaad9e5a0bbb0924478245a970903c9f16b2d602f5946b4163bb4b53c24d",
+      "bytes": 49152
+    }
+  },
+  "tables": {
+    "users": {
+      "src_rows": 9,
+      "dst_rows": 9,
+      "dups_dropped": 0,
+      "identity_next": 10
+    },
+    "login_history": {
+      "src_rows": 68,
+      "dst_rows": 68,
+      "dups_dropped": 0,
+      "identity_next": 69
+    },
+    "usage_log": {
+      "src_rows": 139,
+      "dst_rows": 139,
+      "dups_dropped": 0,
+      "identity_next": 140
+    },
+    "activation_codes": {
+      "src_rows": 0,
+      "dst_rows": 0,
+      "dups_dropped": 0,
+      "identity_next": 1
+    },
+    "registration_attempts": {
+      "src_rows": 2,
+      "dst_rows": 2,
+      "dups_dropped": 0,
+      "identity_next": 3
+    },
+    "stock_history": {
+      "src_rows": 194145,
+      "dst_rows": 194145,
+      "dups_dropped": 0
+    },
+    "financials": {
+      "src_rows": 4680,
+      "dst_rows": 4680,
+      "dups_dropped": 0
+    },
+    "predictions_log": {
+      "src_rows": 3196,
+      "dst_rows": 799,
+      "dups_dropped": 2397,
+      "identity_next": 165342
+    },
+    "concept_board": {
+      "src_rows": 10,
+      "dst_rows": 10,
+      "dups_dropped": 0,
+      "identity_next": 11
+    },
+    "data_meta": {
+      "src_rows": 2,
+      "dst_rows": 2,
+      "dups_dropped": 0
+    },
+    "quality_log": {
+      "src_rows": 2,
+      "dst_rows": 2,
+      "dups_dropped": 0,
+      "identity_next": 3
+    },
+    "stock_profile": {
+      "src_rows": 1,
+      "dst_rows": 1,
+      "dups_dropped": 0
+    },
+    "stock_spot": {
+      "src_rows": 0,
+      "dst_rows": 0,
+      "dups_dropped": 0
+    },
+    "sector_flow": {
+      "src_rows": 0,
+      "dst_rows": 0,
+      "dups_dropped": 0,
+      "identity_next": 1
+    },
+    "macro_indices": {
+      "src_rows": 0,
+      "dst_rows": 0,
+      "dups_dropped": 0,
+      "identity_next": 1
+    },
+    "fund_flow": {
+      "src_rows": 0,
+      "dst_rows": 0,
+      "dups_dropped": 0
+    },
+    "margin_trading": {
+      "src_rows": 0,
+      "dst_rows": 0,
+      "dups_dropped": 0
+    },
+    "northbound_flow": {
+      "src_rows": 0,
+      "dst_rows": 0,
+      "dups_dropped": 0
+    },
+    "market_breadth": {
+      "src_rows": 0,
+      "dst_rows": 0,
+      "dups_dropped": 0
+    },
+    "macro_snapshot": {
+      "src_rows": 0,
+      "dst_rows": 0,
+      "dups_dropped": 0
+    }
+  },
+  "finished_at": "2027-01-01T01:39:43.360858+08:00",
+  "elapsed_s": 10.52,
+  "total_rows": 199857
+}
