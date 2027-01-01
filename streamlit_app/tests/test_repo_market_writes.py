@@ -179,11 +179,21 @@ def test_upsert_macro_indices_both_formats_and_invalid(m, db):
 # ------------------------------------------------------------------ A6 原子性
 
 def test_full_replace_rolls_back_atomically_on_failure(m, db, monkeypatch):
+    # QI-DL-033：写路径由 to_sql 改为显式 INSERT，失败注入点改在事务内 INSERT 语句生成处
+    from db.repo import market_data as md_mod
+
     m.upsert_sector_flow(pd.DataFrame({"板块名称": ["白酒"], "净流入": [1.0]}), today="2024-01-03")
     before = _raw(db, "SELECT date, sector_name, net_flow FROM sector_flow")
-    boom = pd.DataFrame({"板块名称": ["x" * 3], "净流入": [1.0]})
+    boom = pd.DataFrame({"板块名称": ["白酒新"], "净流入": [1.0]})
+    orig = md_mod.insert_into_sql
+
+    def _fail_sector_insert(table, cols, is_pg, suffix=""):
+        if table == "sector_flow":
+            raise RuntimeError("disk full")
+        return orig(table, cols, is_pg, suffix)
+
     with monkeypatch.context() as mp:
-        mp.setattr(pd.DataFrame, "to_sql", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("disk full")))
+        mp.setattr(md_mod, "insert_into_sql", _fail_sector_insert)
         with pytest.raises(RuntimeError):
             m.upsert_sector_flow(boom, today="2024-01-03")
     # 表与 meta 都未变：没有留下"今日已 DELETE 而新行没写入"

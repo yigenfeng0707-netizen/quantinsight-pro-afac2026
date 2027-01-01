@@ -105,7 +105,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install --no-cache-dir -r streamlit_app/requirements.txt pytest
+          # psycopg[binary] 供 QI-DL-033 单测构建 postgresql+psycopg engine（不连库，不启用 PG 后端）
+          pip install --no-cache-dir -r streamlit_app/requirements.txt pytest "psycopg[binary]"
 
       - name: Report data-contract toolchain versions
         run: |

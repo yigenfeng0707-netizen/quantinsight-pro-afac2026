@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from typing import Iterator, Optional
 
 from db import session as _session
+from db.config import BACKEND_POSTGRES
 from db.engine import Engine, get_engine
 
 
@@ -26,12 +27,17 @@ class Repository:
     def settings(self):
         return self._engine.settings
 
+    @property
+    def is_pg(self) -> bool:
+        return self.settings.backend == BACKEND_POSTGRES
+
     @contextmanager
     def read(self, *, budget_ms: Optional[int] = None) -> Iterator:
         conn = self._engine.sa(read_only=True).connect().execution_options(isolation_level="AUTOCOMMIT")
         try:
-            if budget_ms is not None:
-                # engine 的 connect 事件已按 stmt_read_ms 装了预算；这里按次覆盖（重装即重置 deadline）
+            if budget_ms is not None and not self.is_pg:
+                # engine 的 connect 事件已按 stmt_read_ms 装了预算；这里按次覆盖（重装即重置 deadline）。
+                # set_progress_handler 为 sqlite3 专有；PG 语句超时由角色 GUC statement_timeout 承担（QI-DL-035）。
                 _session._install_stmt_budget(conn.connection.dbapi_connection, int(budget_ms))
             yield conn
         finally:
