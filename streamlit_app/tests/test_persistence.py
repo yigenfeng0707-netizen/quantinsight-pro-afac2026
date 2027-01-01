@@ -453,6 +453,49 @@ def test_snapshot_service_respects_deadline(service_env):
     assert res_ok["users"] == "ok"
 
 
+def test_snap_interval_default_60(monkeypatch):
+    monkeypatch.delenv("QI_SNAP_INTERVAL", raising=False)
+    assert P.snap_interval() == 60.0
+    monkeypatch.setenv("QI_SNAP_INTERVAL", "120")
+    assert P.snap_interval() == 120.0
+    for bad in ("0", "-5", "abc"):
+        monkeypatch.setenv("QI_SNAP_INTERVAL", bad)
+        assert P.snap_interval() == 60.0
+
+
+def test_snapshot_service_startup_and_periodic_snapshots(tmp_path):
+    local = tmp_path / "users.db"
+    _make_db(local, rows=3)
+    snap_dir = tmp_path / "snap"
+    svc = P.SnapshotService({"users": local}, snap_dir, interval=0.5)
+    try:
+        svc.start()
+        mpath = snap_dir / "users.manifest.json"
+        deadline = time.monotonic() + 5.0
+        m = None
+        while time.monotonic() < deadline:
+            if mpath.is_file():
+                m = json.loads(mpath.read_text(encoding="utf-8"))
+                if m.get("reason") == "startup":
+                    break
+            time.sleep(0.05)
+        assert m is not None and m["reason"] == "startup"
+        assert m["tables"]["users"] == 3
+
+        # 周期快照随后触发，reason 变为 periodic
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            m = json.loads(mpath.read_text(encoding="utf-8"))
+            if m.get("reason") == "periodic":
+                break
+            time.sleep(0.1)
+        assert m["reason"] == "periodic"
+    finally:
+        atexit.unregister(svc.final_snapshot)
+        svc.stop()
+        svc._thread.join(timeout=2.0)
+
+
 def test_snapshot_service_final_snapshot_never_raises(tmp_path, monkeypatch):
     monkeypatch.setattr(P, "_SERVICE", None)
     svc = P.SnapshotService({"users": tmp_path / "missing.db"}, tmp_path / "snap", interval=1)
