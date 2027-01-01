@@ -34,16 +34,27 @@ _TABLES = (
 
 
 class _TableReader:
-    """对同一逻辑查询 ``SELECT * FROM <table>`` 分别在 SQLite / PG 上读并过 shim 的适配器。"""
+    """对同一逻辑查询分别在 SQLite / PG 上读并过 shim 的适配器。"""
 
     def __init__(self, engine: Engine, *, is_pg: bool):
         self._engine = engine
         self._is_pg = is_pg
 
-    def read_table(self, table: str) -> pd.DataFrame:
+    def _q(self, sql: str) -> pd.DataFrame:
         with self._engine.sa(read_only=True).connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-            df = pd.read_sql(text(f"SELECT * FROM {table}"), conn)
+            df = pd.read_sql(text(sql), conn)
         return apply_frame_shim(df, is_pg=self._is_pg)
+
+    def read_table(self, table: str) -> pd.DataFrame:
+        return self._q(f"SELECT * FROM {table}")
+
+    def read_pred_dedup(self, _table: str = "predictions_log") -> pd.DataFrame:
+        # 对齐 02_migrate 的 D4 去重规则：按 (model_id, asof_date, code) 保留最小 id（组内 pred_20d 一致）。
+        # PG 上因唯一约束已去重，同一查询幂等。
+        return self._q(
+            "SELECT * FROM predictions_log WHERE id IN "
+            "(SELECT MIN(id) FROM predictions_log GROUP BY model_id, asof_date, code)"
+        )
 
 
 @pytest.fixture(scope="module")
@@ -57,13 +68,24 @@ def engines():
 
 def test_shadow_read_all_15_tables_zero_diff(engines):
     lite, pg = engines
+    # 其余 14 表：源 SQLite 与 PG 原始全量 0 diff
     sr = ShadowReadRepository(
         _TableReader(lite, is_pg=False), _TableReader(pg, is_pg=True),
         allowed_methods=["read_table"], float_tol=1e-9,
     )
     for t in _TABLES:
-        sr.compare("read_table", t)
+        if t != "predictions_log":
+            sr.compare("read_table", t)
     sr.assert_no_diff()
+
+    # predictions_log：书面决定的 D4 去重（源 SQLite 3196 → PG 799）按同一 MIN(id) 规则对齐后 0 diff
+    dedup_sr = ShadowReadRepository(
+        _TableReader(lite, is_pg=False), _TableReader(pg, is_pg=True),
+        allowed_methods=["read_pred_dedup"], keys_by_method={"read_pred_dedup": ["id"]}, float_tol=1e-9,
+    )
+    df = dedup_sr.read_pred_dedup()
+    assert len(df) == 799  # D4 去重后目标行数硬断言（源 3,196、去重 2,397）
+    dedup_sr.assert_no_diff()
 
 
 def test_shadow_read_repositories_zero_diff(engines):
@@ -108,11 +130,27 @@ def test_shadow_read_repositories_zero_diff(engines):
     meta_sr.get_quality_log(limit=10)
     meta_sr.assert_no_diff()
 
-    pred_sr = ShadowReadRepository(
-        PredictionsRepository(engine=lite), PredictionsRepository(engine=pg),
-        allowed_methods=["get"], keys_by_method={"get": ["id"]},
-    )
-    with lite.sa(read_only=True).connect() as c:
-        mid = c.execute(text("SELECT model_id FROM predictions_log LIMIT 1")).scalar()
-    pred_sr.get(model_id=mid, limit=50)
-    pred_sr.assert_no_diff()
+    # PredictionsRepository.get 按 id DESC LIMIT 取最近 N 条：源库含未去重重复行，先落一份去重后的临时 SQLite 基准库
+    import sqlite3
+
+    from db.shim import apply_frame_shim as _shim
+    dedup_df = _TableReader(lite, is_pg=False).read_pred_dedup()
+    tmp_db = Path(os.environ.get("QI_TEST_TMP_DIR", str(Path(SQLITE_DB).parent))) / f"_shadow_dedup_pred_{os.getpid()}.db"
+    try:
+        with sqlite3.connect(str(tmp_db)) as raw:
+            dedup_df.to_sql("predictions_log", raw, if_exists="replace", index=False)
+        lite_dedup = Engine(settings=DBSettings(backend=BACKEND_SQLITE, sqlite_path=tmp_db))
+        try:
+            pred_sr = ShadowReadRepository(
+                PredictionsRepository(engine=lite_dedup), PredictionsRepository(engine=pg),
+                allowed_methods=["get"], keys_by_method={"get": ["id"]},
+            )
+            with lite_dedup.sa(read_only=True).connect() as c:
+                mid = c.execute(text("SELECT model_id FROM predictions_log LIMIT 1")).scalar()
+            pred_sr.get(model_id=mid, limit=50)
+            pred_sr.get(limit=100)
+            pred_sr.assert_no_diff()
+        finally:
+            lite_dedup.dispose()
+    finally:
+        tmp_db.unlink(missing_ok=True)
