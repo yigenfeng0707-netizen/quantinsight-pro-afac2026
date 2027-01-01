@@ -20,8 +20,10 @@ from typing import Optional
 import pandas as pd
 from sqlalchemy import text
 
+from db.dialect import date_expr, insert_into_sql
 from db.repo.base import Repository
 from db.repo.meta import upsert as meta_upsert   # 写事务内刷 data_meta（同一连接）
+from db.shim import apply_dict_shim, apply_frame_shim, date_to_str, json_loads_flexible, ts_to_str
 
 logger = logging.getLogger(__name__)
 
@@ -59,8 +61,9 @@ def _days_ago(days: int) -> str:
     return (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
 
 
-def _read_df(conn, sql: str, params: Optional[dict] = None) -> pd.DataFrame:
-    return pd.read_sql(text(sql), conn, params=params or {})
+def _read_df(conn, sql: str, params: Optional[dict] = None, *, is_pg: bool = False) -> pd.DataFrame:
+    df = pd.read_sql(text(sql), conn, params=params or {})
+    return apply_frame_shim(df, is_pg=is_pg)
 
 
 class MarketDataRepository(Repository):
@@ -71,7 +74,7 @@ class MarketDataRepository(Repository):
         """全 A 股实时行情缓存（按总市值降序）；空 → None。V3.13 起不再做表级新鲜度检查。"""
         try:
             with self.read() as conn:
-                df = _read_df(conn, _SPOT_SQL)
+                df = _read_df(conn, _SPOT_SQL, is_pg=self.is_pg)
         except Exception as e:
             logger.warning("读取 stock_spot 失败: %s", e)
             return None
@@ -79,9 +82,11 @@ class MarketDataRepository(Repository):
 
     def get_stock_history(self, code: str, days: int = 365) -> Optional[pd.DataFrame]:
         """个股历史行情（回溯 ``days`` 天，按日期升序）；空 → None。V3.11 起按 code 判断有无数据。"""
+        sql = (_HISTORY_SQL if not self.is_pg else
+               f"SELECT * FROM stock_history WHERE code = :code AND date >= {date_expr('start_date', True)} ORDER BY date")
         try:
             with self.read() as conn:
-                df = _read_df(conn, _HISTORY_SQL, {"code": code, "start_date": _days_ago(days)})
+                df = _read_df(conn, sql, {"code": code, "start_date": _days_ago(days)}, is_pg=self.is_pg)
         except Exception as e:
             logger.warning("读取 stock_history 失败 (%s): %s", code, e)
             return None
@@ -97,7 +102,7 @@ class MarketDataRepository(Repository):
         except Exception as e:
             logger.warning("get_history_stats 失败: %s", e)
             return dict(empty)
-        out["last_updated"] = meta["last_updated"] if meta else None
+        out["last_updated"] = ts_to_str(meta["last_updated"]) if meta else None
         out["source"] = meta["source"] if meta else "qveris"
         return out
 
@@ -110,7 +115,7 @@ class MarketDataRepository(Repository):
         """用每只股票的最新一根 K 线构造行情快照（stock_spot 为空时的 UI 兜底）；空 → None。"""
         try:
             with self.read() as conn:
-                df = _read_df(conn, _SPOT_FROM_HISTORY_SQL)
+                df = _read_df(conn, _SPOT_FROM_HISTORY_SQL, is_pg=self.is_pg)
         except Exception as e:
             logger.warning("get_spot_from_history_latest 失败: %s", e)
             return None
@@ -123,9 +128,11 @@ class MarketDataRepository(Repository):
 
     def get_northbound_flow(self, days: int = 30) -> Optional[pd.DataFrame]:
         """北向资金（回溯 ``days`` 天，按日期升序）；空 → None。"""
+        sql = (_NORTHBOUND_SQL if not self.is_pg else
+               f"SELECT * FROM northbound_flow WHERE date >= {date_expr('start_date', True)} ORDER BY date")
         try:
             with self.read() as conn:
-                df = _read_df(conn, _NORTHBOUND_SQL, {"start_date": _days_ago(days)})
+                df = _read_df(conn, sql, {"start_date": _days_ago(days)}, is_pg=self.is_pg)
         except Exception as e:
             logger.warning("读取 northbound_flow 失败: %s", e)
             return None
@@ -135,7 +142,7 @@ class MarketDataRepository(Repository):
         """板块资金流（日期降序、净流入升序）；空 → None。"""
         try:
             with self.read() as conn:
-                df = _read_df(conn, _SECTOR_FLOW_SQL)
+                df = _read_df(conn, _SECTOR_FLOW_SQL, is_pg=self.is_pg)
         except Exception as e:
             logger.warning("读取 sector_flow 失败: %s", e)
             return None
@@ -145,7 +152,7 @@ class MarketDataRepository(Repository):
         """融资融券（按日期升序）；空 → None。"""
         try:
             with self.read() as conn:
-                df = _read_df(conn, _MARGIN_SQL)
+                df = _read_df(conn, _MARGIN_SQL, is_pg=self.is_pg)
         except Exception as e:
             logger.warning("读取 margin_trading 失败: %s", e)
             return None
@@ -165,7 +172,7 @@ class MarketDataRepository(Repository):
             return None
         result: dict = {}
         for row in rows:
-            result.setdefault(row["indicator_name"], {})[row["date"]] = row["value"]
+            result.setdefault(row["indicator_name"], {})[date_to_str(row["date"])] = row["value"]
         return result
 
     def get_fund_flow(self) -> Optional[dict]:
@@ -178,14 +185,14 @@ class MarketDataRepository(Repository):
             return None
         if not rows:
             return None
-        return {row["date"]: {"main_flow": row["main_flow"], "retail_flow": row["retail_flow"],
-                              "north_flow": row["north_flow"]} for row in rows}
+        return {date_to_str(row["date"]): {"main_flow": row["main_flow"], "retail_flow": row["retail_flow"],
+                                          "north_flow": row["north_flow"]} for row in rows}
 
     def get_concept_board(self) -> Optional[pd.DataFrame]:
         """最新概念板块（涨跌幅降序）；空 → None。"""
         try:
             with self.read() as conn:
-                df = _read_df(conn, _CONCEPT_BOARD_SQL)
+                df = _read_df(conn, _CONCEPT_BOARD_SQL, is_pg=self.is_pg)
         except Exception as e:
             logger.warning("读取 concept_board 失败: %s", e)
             return None
@@ -199,7 +206,7 @@ class MarketDataRepository(Repository):
         except Exception as e:
             logger.warning("读取 market_breadth 失败: %s", e)
             return None
-        return dict(row) if row is not None else None
+        return apply_dict_shim(dict(row), is_pg=self.is_pg) if row is not None else None
 
     def get_macro_snapshot(self) -> Optional[dict]:
         """宏观快照（最新一行的 ``data_json`` 解析后）；空 / 坏 JSON → None。"""
@@ -211,10 +218,7 @@ class MarketDataRepository(Repository):
             return None
         if row is None:
             return None
-        try:
-            return json.loads(row["data_json"])
-        except (json.JSONDecodeError, KeyError, TypeError):
-            return None
+        return json_loads_flexible(row["data_json"])
 
     # ==================================================================
     # 写侧：全量替换 / 跳过已有日期追加 / 逐行 ON CONFLICT upsert
@@ -266,18 +270,19 @@ class MarketDataRepository(Repository):
 
     # ---- SQL ----
 
-    _UPSERT_SPOT_ROW_SQL = """INSERT INTO stock_spot (code, name, latest_price, change_pct, pe_ttm, pb,
-            total_mv, turnover_rate, amount, change_pct_60d, updated_at)
-        VALUES (:code, :name, :latest_price, :change_pct, :pe_ttm, :pb,
-            :total_mv, :turnover_rate, :amount, :change_pct_60d, :updated_at)
-        ON CONFLICT(code) DO UPDATE SET
+    # 写 SQL：由 insert_into_sql 统一生成 INSERT + VALUES 的 date/ts/json 方言 CAST（QI-DL-033），
+    # 替代 pandas to_sql（PG 下类型推断/参数 OID 不稳，且北向 SELECT+isin 在 PG date 类型下比对失效）。
+    _SPOT_UPSERT_TAIL = """ON CONFLICT(code) DO UPDATE SET
             name=excluded.name, latest_price=excluded.latest_price, change_pct=excluded.change_pct,
             pe_ttm=excluded.pe_ttm, pb=excluded.pb, total_mv=excluded.total_mv,
             turnover_rate=excluded.turnover_rate, amount=excluded.amount,
             change_pct_60d=excluded.change_pct_60d, updated_at=excluded.updated_at"""
 
-    _UPSERT_HISTORY_SQL = """INSERT INTO stock_history (code, date, open, close, high, low, volume, amount, pct_change, turnover)
-        VALUES (:code, :date, :open, :close, :high, :low, :volume, :amount, :pct_change, :turnover)
+    @staticmethod
+    def _upsert_history_sql(is_pg: bool) -> str:
+        d = date_expr("date", is_pg)
+        return f"""INSERT INTO stock_history (code, date, open, close, high, low, volume, amount, pct_change, turnover)
+        VALUES (:code, {d}, :open, :close, :high, :low, :volume, :amount, :pct_change, :turnover)
         ON CONFLICT(code, date) DO UPDATE SET
             open=COALESCE(excluded.open, stock_history.open),
             close=COALESCE(excluded.close, stock_history.close),
@@ -288,29 +293,8 @@ class MarketDataRepository(Repository):
             pct_change=COALESCE(excluded.pct_change, stock_history.pct_change),
             turnover=COALESCE(excluded.turnover, stock_history.turnover)"""
 
-    _UPSERT_FUND_FLOW_SQL = """INSERT INTO fund_flow (date, main_flow, retail_flow, north_flow)
-        VALUES (:date, :main_flow, :retail_flow, :north_flow)
-        ON CONFLICT(date) DO UPDATE SET
-            main_flow=excluded.main_flow, retail_flow=excluded.retail_flow, north_flow=excluded.north_flow"""
-
-    _UPSERT_MARGIN_SQL = """INSERT INTO margin_trading (date, buy_amount, sell_amount, balance)
-        VALUES (:date, :buy_amount, :sell_amount, :balance)
-        ON CONFLICT(date) DO UPDATE SET
-            buy_amount=excluded.buy_amount, sell_amount=excluded.sell_amount, balance=excluded.balance"""
-
-    _UPSERT_BREADTH_SQL = """INSERT INTO market_breadth (date, limit_up, limit_down, up_count, down_count, flat_count, total)
-        VALUES (:date, :limit_up, :limit_down, :up_count, :down_count, :flat_count, :total)
-        ON CONFLICT(date) DO UPDATE SET
-            limit_up=excluded.limit_up, limit_down=excluded.limit_down, up_count=excluded.up_count,
-            down_count=excluded.down_count, flat_count=excluded.flat_count, total=excluded.total"""
-
-    _UPSERT_MACRO_SNAPSHOT_SQL = """INSERT INTO macro_snapshot (date, data_json, updated_at)
-        VALUES (:date, :data_json, :updated_at)
-        ON CONFLICT(date) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at"""
-
-    _UPSERT_MACRO_INDICES_SQL = """INSERT INTO macro_indices (date, indicator_name, value)
-        VALUES (:date, :indicator_name, :value)
-        ON CONFLICT(date, indicator_name) DO UPDATE SET value=excluded.value"""
+    def _meta(self, conn, table: str, count: int, source: str = "akshare") -> None:
+        meta_upsert(conn, table, count, source, is_pg=self.is_pg)
 
     # ---- 纯函数：列映射 / 清洗（无 IO，便于测试）----
 
@@ -382,11 +366,12 @@ class MarketDataRepository(Repository):
         if write_df is None:
             logger.warning("upsert_stock_spot: 清洗后无有效数据, 跳过")
             return 0
+        payload = self._records(write_df, self._SPOT_COLS)
         try:
             with self.write() as conn:
                 conn.execute(text("DELETE FROM stock_spot"))
-                meta_upsert(conn, "stock_spot", len(write_df))
-                write_df[self._SPOT_COLS].to_sql("stock_spot", conn, if_exists="append", index=False)
+                self._meta(conn, "stock_spot", len(write_df))
+                conn.execute(text(insert_into_sql("stock_spot", self._SPOT_COLS, self.is_pg)), payload)
             logger.info("upsert_stock_spot: 写入 %d 行", len(write_df))
             return len(write_df)
         except Exception as e:
@@ -404,8 +389,8 @@ class MarketDataRepository(Repository):
         payload = self._records(write_df, self._SPOT_COLS)
         try:
             with self.write() as conn:
-                conn.execute(text(self._UPSERT_SPOT_ROW_SQL), payload)
-                meta_upsert(conn, "stock_spot", int(conn.execute(text("SELECT COUNT(*) FROM stock_spot")).scalar()), source)
+                conn.execute(text(insert_into_sql("stock_spot", self._SPOT_COLS, self.is_pg, self._SPOT_UPSERT_TAIL)), payload)
+                self._meta(conn, "stock_spot", int(conn.execute(text("SELECT COUNT(*) FROM stock_spot")).scalar()), source)
             logger.info("upsert_stock_spot_rows: 更新 %d 行 (source=%s)", len(payload), source)
             return len(payload)
         except Exception as e:
@@ -420,8 +405,8 @@ class MarketDataRepository(Repository):
         rows = self.build_history_rows(code, df)
         try:
             with self.write() as conn:
-                conn.execute(text(self._UPSERT_HISTORY_SQL), rows)
-                meta_upsert(conn, "stock_history", int(conn.execute(text("SELECT COUNT(*) FROM stock_history")).scalar()))
+                conn.execute(text(self._upsert_history_sql(self.is_pg)), rows)
+                self._meta(conn, "stock_history", int(conn.execute(text("SELECT COUNT(*) FROM stock_history")).scalar()))
             logger.info("upsert_stock_history (%s): upsert %d 行", code, len(rows))
             return len(rows)
         except Exception as e:
@@ -437,17 +422,20 @@ class MarketDataRepository(Repository):
         write_df = self._map_columns(df, self._NORTHBOUND_COL_MAP, self._NORTHBOUND_ALT_MAP,
                                      fill_missing=True, required=self._NORTHBOUND_COLS)
         write_df["date"] = write_df["date"].astype(str)
+        cols = self._NORTHBOUND_COLS
+        payload = self._records(write_df, cols)
         try:
             with self.write() as conn:
-                existing = {r[0] for r in conn.execute(text("SELECT date FROM northbound_flow")).all()}
-                new_rows = write_df[~write_df["date"].isin(existing)]
-                if new_rows.empty:
+                # 单条 ON CONFLICT DO NOTHING 原子跳过已有日期（兼容 PG date 类型，不再把 str 与 date 比较）
+                res = conn.execute(text(insert_into_sql(
+                    "northbound_flow", cols, self.is_pg, "ON CONFLICT(date) DO NOTHING")), payload)
+                inserted = res.rowcount if res.rowcount is not None and res.rowcount >= 0 else len(payload)
+                if inserted == 0:
                     logger.debug("upsert_northbound_flow: 无新数据")
                     return 0
-                new_rows[self._NORTHBOUND_COLS].to_sql("northbound_flow", conn, if_exists="append", index=False)
-                meta_upsert(conn, "northbound_flow", int(conn.execute(text("SELECT COUNT(*) FROM northbound_flow")).scalar()))
-            logger.info("upsert_northbound_flow: 追加 %d 行", len(new_rows))
-            return len(new_rows)
+                self._meta(conn, "northbound_flow", int(conn.execute(text("SELECT COUNT(*) FROM northbound_flow")).scalar()))
+            logger.info("upsert_northbound_flow: 追加 %d 行", inserted)
+            return int(inserted)
         except Exception as e:
             logger.error("upsert_northbound_flow 失败: %s", e)
             raise
@@ -465,12 +453,13 @@ class MarketDataRepository(Repository):
             logger.warning("upsert_sector_flow: 无有效板块名称，跳过")
             return 0
         cols = ["date"] + self._SECTOR_COLS
+        payload = self._records(write_df, cols)
         try:
             with self.write() as conn:
                 conn.execute(text("DELETE FROM sector_flow WHERE date = :d"), {"d": today})
                 total = int(conn.execute(text("SELECT COUNT(*) FROM sector_flow")).scalar())
-                meta_upsert(conn, "sector_flow", total + len(write_df))
-                write_df[cols].to_sql("sector_flow", conn, if_exists="append", index=False)
+                self._meta(conn, "sector_flow", total + len(write_df))
+                conn.execute(text(insert_into_sql("sector_flow", cols, self.is_pg)), payload)
             logger.info("upsert_sector_flow: 写入 %d 行 (日期: %s)", len(write_df), today)
             return len(write_df)
         except Exception as e:
@@ -488,8 +477,11 @@ class MarketDataRepository(Repository):
         try:
             with self.write() as conn:
                 if payload:
-                    conn.execute(text(self._UPSERT_MARGIN_SQL), payload)
-                meta_upsert(conn, "margin_trading", int(conn.execute(text("SELECT COUNT(*) FROM margin_trading")).scalar()))
+                    conn.execute(text(insert_into_sql(
+                        "margin_trading", self._MARGIN_COLS, self.is_pg,
+                        "ON CONFLICT(date) DO UPDATE SET buy_amount=excluded.buy_amount, "
+                        "sell_amount=excluded.sell_amount, balance=excluded.balance")), payload)
+                self._meta(conn, "margin_trading", int(conn.execute(text("SELECT COUNT(*) FROM margin_trading")).scalar()))
             logger.info("upsert_margin_trading: upsert %d 行", len(write_df))
             return len(payload)
         except Exception as e:
@@ -506,8 +498,11 @@ class MarketDataRepository(Repository):
                     "north_flow": v.get("north_flow")} for d, v in data.items()]
         try:
             with self.write() as conn:
-                conn.execute(text(self._UPSERT_FUND_FLOW_SQL), payload)
-                meta_upsert(conn, "fund_flow", int(conn.execute(text("SELECT COUNT(*) FROM fund_flow")).scalar()))
+                conn.execute(text(insert_into_sql(
+                    "fund_flow", ["date", "main_flow", "retail_flow", "north_flow"], self.is_pg,
+                    "ON CONFLICT(date) DO UPDATE SET main_flow=excluded.main_flow, "
+                    "retail_flow=excluded.retail_flow, north_flow=excluded.north_flow")), payload)
+                self._meta(conn, "fund_flow", int(conn.execute(text("SELECT COUNT(*) FROM fund_flow")).scalar()))
             logger.info("upsert_fund_flow: 写入 %d 条", len(payload))
             return len(payload)
         except Exception as e:
@@ -528,12 +523,13 @@ class MarketDataRepository(Repository):
             logger.warning("upsert_concept_board: 无有效板块名称，跳过")
             return 0
         cols = ["date"] + self._CONCEPT_COLS
+        payload = self._records(write_df, cols)
         try:
             with self.write() as conn:
                 conn.execute(text("DELETE FROM concept_board WHERE date = :d"), {"d": today})
                 total = int(conn.execute(text("SELECT COUNT(*) FROM concept_board")).scalar())
-                meta_upsert(conn, "concept_board", total + len(write_df), source)
-                write_df[cols].to_sql("concept_board", conn, if_exists="append", index=False)
+                self._meta(conn, "concept_board", total + len(write_df), source)
+                conn.execute(text(insert_into_sql("concept_board", cols, self.is_pg)), payload)
             logger.info("upsert_concept_board: 写入 %d 行 (日期: %s)", len(write_df), today)
             return len(write_df)
         except Exception as e:
@@ -551,8 +547,14 @@ class MarketDataRepository(Repository):
                    "flat_count": stats.get("flat"), "total": stats.get("total")}
         try:
             with self.write() as conn:
-                conn.execute(text(self._UPSERT_BREADTH_SQL), payload)
-                meta_upsert(conn, "market_breadth", 1, source)
+                conn.execute(text(insert_into_sql(
+                    "market_breadth",
+                    ["date", "limit_up", "limit_down", "up_count", "down_count", "flat_count", "total"],
+                    self.is_pg,
+                    "ON CONFLICT(date) DO UPDATE SET limit_up=excluded.limit_up, limit_down=excluded.limit_down, "
+                    "up_count=excluded.up_count, down_count=excluded.down_count, "
+                    "flat_count=excluded.flat_count, total=excluded.total")), payload)
+                self._meta(conn, "market_breadth", 1, source)
             logger.info("upsert_market_breadth: 完成 (%s)", today)
             return 1
         except Exception as e:
@@ -568,8 +570,10 @@ class MarketDataRepository(Repository):
         payload = {"date": today, "data_json": json.dumps(data, ensure_ascii=False, default=str), "updated_at": now or _now_iso()}
         try:
             with self.write() as conn:
-                conn.execute(text(self._UPSERT_MACRO_SNAPSHOT_SQL), payload)
-                meta_upsert(conn, "macro_snapshot", 1, source)
+                conn.execute(text(insert_into_sql(
+                    "macro_snapshot", ["date", "data_json", "updated_at"], self.is_pg,
+                    "ON CONFLICT(date) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at")), payload)
+                self._meta(conn, "macro_snapshot", 1, source)
             logger.info("upsert_macro_snapshot: 完成 (%s)", today)
             return 1
         except Exception as e:
@@ -599,8 +603,10 @@ class MarketDataRepository(Repository):
             return 0
         try:
             with self.write() as conn:
-                conn.execute(text(self._UPSERT_MACRO_INDICES_SQL), payload)
-                meta_upsert(conn, "macro_indices", int(conn.execute(text("SELECT COUNT(*) FROM macro_indices")).scalar()))
+                conn.execute(text(insert_into_sql(
+                    "macro_indices", ["date", "indicator_name", "value"], self.is_pg,
+                    "ON CONFLICT(date, indicator_name) DO UPDATE SET value=excluded.value")), payload)
+                self._meta(conn, "macro_indices", int(conn.execute(text("SELECT COUNT(*) FROM macro_indices")).scalar()))
             logger.info("upsert_macro_indices: 写入 %d 条指标", len(payload))
             return len(payload)
         except Exception as e:

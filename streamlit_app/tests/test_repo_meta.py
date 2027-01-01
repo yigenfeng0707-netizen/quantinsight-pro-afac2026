@@ -175,9 +175,18 @@ def test_pg_dsn_not_in_repr(monkeypatch):
     assert "pg_dsn" not in Engine(settings=s).describe()
 
 
-def test_postgres_sa_engine_not_implemented_yet(settings):
+def test_postgres_sa_engine_requires_dsn_and_builds_psycopg_engine(settings):
+    # QI-DL-033 起支持 PG：无 DSN 仍明确拒绝；有 DSN 则构建 postgresql+psycopg 引擎（此处不连库）
     with pytest.raises(PermanentDBError):
         build_sa_engine(settings.with_backend("postgres"))
+    pg = settings.with_backend("postgres")
+    from dataclasses import replace as _dc_replace
+    pg = _dc_replace(pg, pg_dsn="postgresql://u:p@127.0.0.1:5432/qi")
+    eng = build_sa_engine(pg, read_only=True)
+    try:
+        assert eng.dialect.name == "postgresql" and eng.dialect.driver == "psycopg"
+    finally:
+        eng.dispose()
 
 
 def test_dispose_clears_singleton_and_disposes_sa_engines(seeded):

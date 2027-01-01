@@ -15,7 +15,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
-from db.config import BACKEND_SQLITE, DBSettings
+from db.config import BACKEND_POSTGRES, BACKEND_SQLITE, DBSettings
+from db.dialect import pg_sa_url
 from db.errors import PermanentDBError
 
 # sqlite 连接统一 PRAGMA（见 db.session.connection）
@@ -38,11 +39,17 @@ def build_sa_engine(settings: DBSettings, *, read_only: bool = False):
     - **ro**（``read_only=True``）：``mode=ro`` + ``query_only``，物理上无法写入；不装 begin 监听
       （只读连接上 BEGIN IMMEDIATE 会失败），仓库层用 AUTOCOMMIT 读。
 
-    PG（``QI_PG_DSN``）为 P1 后续 PR 接 psycopg，本波抛 PermanentDBError。
+    PG（``QI_PG_DSN``，QI-DL-033）：``postgresql+psycopg://`` + ``pool_pre_ping=True``；按角色分池的容量
+    参数与 ``statement_timeout`` 分级由 QI-DL-035 细化。ro/rw 的角色权限由 01_schema.sql 的 GUC/GRANT 保证
+    （``qi_app`` / ``qi_etl`` / ``qi_dataagent_ro``）。
     """
+    if settings.backend == BACKEND_POSTGRES:
+        if not settings.pg_dsn:
+            raise PermanentDBError("backend=postgres 需要 QI_PG_DSN")
+        from sqlalchemy import create_engine
+        return create_engine(pg_sa_url(settings.pg_dsn), pool_pre_ping=True)
     if settings.backend != BACKEND_SQLITE:
-        raise PermanentDBError(
-            f"backend={settings.backend!r} 的 SQLAlchemy engine 本波未实现（仅 {BACKEND_SQLITE}；PG 为 P1）")
+        raise PermanentDBError(f"backend={settings.backend!r} 不支持（支持 {BACKEND_SQLITE} / {BACKEND_POSTGRES}）")
     if settings.sqlite_path is None:
         raise PermanentDBError("sqlite backend 需要 sqlite_path")
     from sqlalchemy import create_engine, event
