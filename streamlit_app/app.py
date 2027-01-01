@@ -27,93 +27,73 @@ logging.basicConfig(level=logging.WARNING)
 logger = logging.getLogger(__name__)
 
 try:
-    from features.sqlite_data_layer import QIDataDB
-    _qi_db = QIDataDB()
+    from features.sqlite_data_layer import get_qi_db as _get_qi_db_singleton
     HAS_SQLITE_DB = True
 except ImportError:
-    _qi_db = None
+    _get_qi_db_singleton = None
     HAS_SQLITE_DB = False
 
-# ============== 数据库初始化（魔搭兼容，启动时自动生成演示数据）===============
-# 魔搭拒绝 >10MB 非 LFS 文件，且容器构建时无法解析 LFS。
-# 方案：优先解压 .gz；若无 .gz 或解压失败，生成演示数据确保回测可用。
-import gzip as _gzip
-import shutil as _shutil
-import sqlite3 as _sqlite3
-import numpy as _np
 
-_db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'qi_data.db')
-_db_gz_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'qi_data_db.gz')
+def get_qi_db():
+    """SQLite 数据层访问器（懒实例化，QI-DL-011 / A12）
 
-def _ensure_database():
-    """确保 qi_data.db 存在且有效（>1MB）"""
-    if os.path.exists(_db_path) and os.path.getsize(_db_path) > 1000000:
-        return  # 已有有效数据库
-    # 尝试解压
-    if os.path.exists(_db_gz_path):
-        try:
-            with open(_db_gz_path, 'rb') as f_in, open(_db_path, 'wb') as f_out:
-                _shutil.copyfileobj(_gzip.GzipFile(fileobj=f_in), f_out)
-            if os.path.getsize(_db_path) > 1000000:
-                print(f"[DB] Decompressed from gz: {os.path.getsize(_db_path)} bytes")
-                return
-        except Exception as _e:
-            print(f"[DB] Decompression failed: {_e}")
-    # 生成演示数据
-    print("[DB] Generating demo stock data...")
-    _np.random.seed(42)
-    conn = _sqlite3.connect(_db_path)
-    c = conn.cursor()
-    c.execute("CREATE TABLE IF NOT EXISTS stock_history (code TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
-    dates = pd.date_range('2015-01-01', '2026-12-01', freq='B')
-    codes = ['sh000300', 'sh000905', 'sz399006']
-    for code in codes:
-        base = 3500 if '300' in code else 5000 if '905' in code else 1500
-        for noise_level in [1]:
-            returns = _np.random.normal(0.0003, 0.015, len(dates))
-            prices = base * _np.cumprod(1 + returns)
-            for i, dt in enumerate(dates):
-                c.execute("INSERT INTO stock_history VALUES (?,?,?,?,?,?,?)",
-                          (code, dt.strftime('%Y-%m-%d'),
-                           prices[i]*(1+_np.random.normal(0,0.005)),
-                           prices[i]*(1+_np.random.normal(0,0.01)),
-                           prices[i]*(1+_np.random.normal(0,0.01)),
-                           prices[i],
-                           _np.random.randint(1000000, 50000000)))
-    conn.commit()
-    conn.close()
-    print(f"[DB] Demo data generated: {os.path.getsize(_db_path)} bytes")
+    不再在模块导入期执行 QIDataDB()：其 __init__ 会立即建连建表，曾发生在 qi_data_db.gz
+    被解压覆盖之前——空库先被创建、再被原地覆盖、主线程持有陈旧连接。现在首个真正的读写
+    请求才建连，此时库已由 entrypoint / 下方的 _ensure_database() 准备就绪。
+    数据层不可用时返回 None；首次创建失败则记日志并置 HAS_SQLITE_DB=False 走降级。
+    """
+    global HAS_SQLITE_DB
+    if not HAS_SQLITE_DB or _get_qi_db_singleton is None:
+        return None
+    try:
+        return _get_qi_db_singleton()
+    except Exception as _e:
+        logger.exception(f'SQLite 数据层初始化失败，降级为无缓存模式: {_e}')
+        HAS_SQLITE_DB = False
+        return None
 
+
+# ============== 数据库初始化（魔搭兼容：启动时解压 qi_data_db.gz）===============
+# 魔搭拒绝 >10MB 非 LFS 文件。容器由 deploy/modelscope/entrypoint.sh 在 streamlit run 之前解压；
+# 这里调用同一统一入口（features/persistence.ensure_qi_data_db）兜底本地 / 非 entrypoint 启动，
+# 并保证早于任何 get_qi_db() 调用。路径解析与 sqlite_data_layer 共用 resolve_db_path()。
+# 若 .gz 缺失或解压失败：不再合成随机游走假数据（A4），页面提示"数据未就绪"。
 try:
-    _ensure_database()
-except Exception as _e:
-    print(f"[DB] Initialization failed: {_e}")
+    from features import persistence as _persistence
+except ImportError:
+    _persistence = None
 
-# ============== 财报后台引导（仅容器：QI_FIN_BOOTSTRAP=1） ==============（仅容器：QI_FIN_BOOTSTRAP=1） ==============
-# app.py 每次 rerun 都会重新执行到这里，用 session_state 保证每会话只起一个线程。
-# 线程跑 scripts/build_financials.py（幂等 --skip-if-rows），失败静默——绝不影响主服务。
+def _ensure_database() -> bool:
+    """确保 qi_data.db 存在且有效（>1MB）；返回是否就绪"""
+    if _persistence is None:
+        return False
+    try:
+        return _persistence.ensure_qi_data_db()
+    except Exception as _e:
+        logger.error(f'[DB] Initialization failed: {_e}')
+        return False
+
+_QI_DATA_READY = _ensure_database()
+
+# 持久化快照（QI-DL-012）：仅 QI_PERSIST=snapshot 时启动后台周期快照（进程级一次）；
+# 默认 none = 完全关闭，与此前行为一致。任何异常只记日志。
+if _persistence is not None and _persistence.persistence_enabled():
+    try:
+        _persistence.start_snapshot_service()
+    except Exception as _e:
+        logger.error(f'[persistence] 快照服务启动失败（忽略）: {_e}')
+
+# ============== 财报后台引导（仅容器：QI_FIN_BOOTSTRAP=1） ==============
+# 进程级只起一次：锁与标志放在 features/fin_bootstrap.py 的模块级（app.py 每次 rerun 都在
+# 新命名空间重新执行，这里的模块级变量无法跨 rerun 保留，也不能再依赖 session_state）。
+# 后台 daemon 线程跑 scripts/build_financials.py（幂等 --skip-if-rows），失败静默——绝不影响主服务。
 import os as _os
-import sys as _sys
-import threading as _threading
-if (_os.environ.get("QI_FIN_BOOTSTRAP") == "1" and HAS_SQLITE_DB
-        and 'fin_bootstrap_started' not in st.session_state):
-    st.session_state.fin_bootstrap_started = True
-
-    def _fin_bootstrap():
-        try:
-            import subprocess as _sp
-            _root = _os.path.dirname(_os.path.abspath(__file__))
-            _sp.run(
-                [_sys.executable, _os.path.join(_root, "scripts", "build_financials.py"),
-                 "--skip-if-rows", "150", "--sleep", "0.5"],
-                cwd=_root,
-                stdout=open(_os.path.join(_root, "logs_fin_bootstrap.log"), "w"),
-                stderr=_sp.STDOUT, timeout=900)
-        except Exception:
-            pass  # 引导失败不影响应用；财务接地自动退化为空
-
-    _threading.Thread(target=_fin_bootstrap, daemon=True,
-                      name="fin-bootstrap").start()
+if _os.environ.get("QI_FIN_BOOTSTRAP") == "1" and HAS_SQLITE_DB:
+    try:
+        from features import fin_bootstrap as _fin_bootstrap
+        _fin_bootstrap.start_once()
+    except Exception as _e:
+        logger.warning(f'财报引导线程未能启动（不影响应用）: {_e}')
 
 
 # ============== akshare 安全调用封装 ==============
@@ -242,7 +222,7 @@ def safe_get_spot_df():
     # 1. Try SQLite first (fastest, always available)
     if HAS_SQLITE_DB:
         try:
-            df = _qi_db.get_stock_spot()
+            df = get_qi_db().get_stock_spot()
             if df is not None and len(df) > 0:
                 # Map SQLite column names to akshare-style column names
                 col_map = {
@@ -267,7 +247,7 @@ def safe_get_spot_df():
             # 同时写入 SQLite 缓存
             if HAS_SQLITE_DB:
                 try:
-                    _qi_db.upsert_stock_spot(df)
+                    get_qi_db().upsert_stock_spot(df)
                 except Exception:
                     pass
             return df
@@ -282,7 +262,7 @@ def safe_get_spot_df():
             # 同时写入 SQLite 缓存
             if HAS_SQLITE_DB:
                 try:
-                    _qi_db.upsert_stock_spot(df)
+                    get_qi_db().upsert_stock_spot(df)
                 except Exception:
                     pass
             return df
@@ -295,7 +275,7 @@ def safe_get_spot_df():
         # 同时写入 SQLite 缓存
         if HAS_SQLITE_DB:
             try:
-                _qi_db.upsert_stock_spot(result)
+                get_qi_db().upsert_stock_spot(result)
             except Exception:
                 pass
         return result
@@ -309,7 +289,7 @@ def safe_get_spot_df():
             if df is not None and len(df) > 0:
                 if HAS_SQLITE_DB:
                     try:
-                        _qi_db.upsert_stock_spot_rows(df, source="qveris")
+                        get_qi_db().upsert_stock_spot_rows(df, source="qveris")
                     except Exception:
                         pass
                 return df
@@ -435,7 +415,7 @@ def safe_get_stock_info(stock_code: str) -> dict:
     # 1. Try SQLite first
     if HAS_SQLITE_DB:
         try:
-            profile = _qi_db.get_stock_profile(stock_code)
+            profile = get_qi_db().get_stock_profile(stock_code)
             if profile:
                 return profile
         except Exception:
@@ -449,7 +429,7 @@ def safe_get_stock_info(stock_code: str) -> dict:
             # 写入 SQLite 缓存
             if HAS_SQLITE_DB:
                 try:
-                    _qi_db.upsert_stock_profile(stock_code, json.dumps(profile, ensure_ascii=False))
+                    get_qi_db().upsert_stock_profile(stock_code, json.dumps(profile, ensure_ascii=False))
                 except Exception:
                     pass
             return profile
@@ -472,7 +452,7 @@ def safe_get_stock_info(stock_code: str) -> dict:
             # 写入 SQLite 缓存
             if HAS_SQLITE_DB and info_dict:
                 try:
-                    _qi_db.upsert_stock_profile(stock_code, json.dumps(info_dict, ensure_ascii=False))
+                    get_qi_db().upsert_stock_profile(stock_code, json.dumps(info_dict, ensure_ascii=False))
                 except Exception:
                     pass
             return info_dict
@@ -482,7 +462,7 @@ def safe_get_stock_info(stock_code: str) -> dict:
     # V3.13: 从 stock_spot 表构造 profile (ECS 上 akshare/东方财富被封时的兜底)
     if HAS_SQLITE_DB:
         try:
-            df_spot = _qi_db.get_stock_spot()
+            df_spot = get_qi_db().get_stock_spot()
             if df_spot is not None and not df_spot.empty:
                 code_str = str(stock_code).strip()
                 row = df_spot[df_spot['code'].astype(str).str.strip() == code_str]
@@ -997,6 +977,10 @@ if 'auth_last_page' not in st.session_state:
 from ui_themes import apply_theme, render_theme_toggle
 apply_theme()
 
+# 行情数据库未就绪提示（A4：不再合成假数据；仅当 data/qi_data.db 无效且无法从 .gz 解压时显示）
+if not _QI_DATA_READY:
+    st.error('⚠️ 行情数据库未就绪：data/qi_data.db 缺失或无法从 qi_data_db.gz 解压，本地缓存/回测相关功能可能不可用或退化为演示数据')
+
 # ============== 数据加载（缓存）==============
 @st.cache_data(ttl=3600)
 def load_hs300():
@@ -1065,7 +1049,7 @@ def load_northbound_flow():
     # 0. Try SQLite first
     if HAS_SQLITE_DB:
         try:
-            nb_df = _qi_db.get_northbound_flow(days=5)
+            nb_df = get_qi_db().get_northbound_flow(days=5)
             if nb_df is not None and len(nb_df) > 0:
                 # Find the net flow column
                 flow_col = None
@@ -1095,7 +1079,7 @@ def load_northbound_flow():
             # 写入 SQLite 缓存
             if HAS_SQLITE_DB:
                 try:
-                    _qi_db.upsert_northbound_flow(nb_df)
+                    get_qi_db().upsert_northbound_flow(nb_df)
                 except Exception:
                     pass
             flow_col = None
@@ -1148,7 +1132,7 @@ def _fetch_northbound_df_cached(days: int = 30):
     df_north = None
     if HAS_SQLITE_DB:
         try:
-            df_north = _qi_db.get_northbound_flow(days=days)
+            df_north = get_qi_db().get_northbound_flow(days=days)
             if df_north is not None and len(df_north) > 0:
                 return df_north
         except Exception as e:
@@ -1159,7 +1143,7 @@ def _fetch_northbound_df_cached(days: int = 30):
         if df_north is not None and len(df_north) > 0:
             if HAS_SQLITE_DB:
                 try:
-                    _qi_db.upsert_northbound_flow(df_north)
+                    get_qi_db().upsert_northbound_flow(df_north)
                 except Exception:
                     pass
             return df_north
@@ -1201,7 +1185,7 @@ def get_current_price(stock_code: str) -> float:
     # V3.13: 优先直接查 SQLite stock_spot 表 (避免 safe_get_spot_df 的超时链)
     if HAS_SQLITE_DB:
         try:
-            df = _qi_db.get_stock_spot()
+            df = get_qi_db().get_stock_spot()
             if df is not None and not df.empty:
                 code_str = str(stock_code).strip()
                 row = df[df['code'].astype(str).str.strip() == code_str]
@@ -1263,7 +1247,7 @@ def load_stock_pool():
     # 1. SQLite 缓存（毫秒级）
     if HAS_SQLITE_DB:
         try:
-            df = _normalize_stock_pool_df(_qi_db.get_stock_spot())
+            df = _normalize_stock_pool_df(get_qi_db().get_stock_spot())
             if df is not None and len(df) > 0:
                 return df
         except Exception:
@@ -1275,7 +1259,7 @@ def load_stock_pool():
         if df is not None and len(df) > 0:
             if HAS_SQLITE_DB:
                 try:
-                    _qi_db.upsert_stock_spot(df)
+                    get_qi_db().upsert_stock_spot(df)
                 except Exception:
                     pass
             return _normalize_stock_pool_df(df)
@@ -1930,7 +1914,7 @@ elif page == '🤖 AI 投研问答':
                         st.session_state.main_agent = MainAgent(
                             cache_manager=st.session_state.data_cache_mgr,
                             llm_config=llm_config,
-                            qi_db=_qi_db if HAS_SQLITE_DB else None,  # V3.11: 传入 SQLite 实例
+                            qi_db=get_qi_db(),  # V3.11: 传入 SQLite 实例（懒实例化；数据层不可用时为 None）
                         )
                         st.session_state['_ma_llm_key'] = llm_config.get('api_key')
                     agent = st.session_state.main_agent
@@ -2187,7 +2171,7 @@ elif page == '📡 另类数据仪表盘':
             _concept_source = ''
             if HAS_SQLITE_DB:
                 try:
-                    df_concept = _qi_db.get_concept_board()
+                    df_concept = get_qi_db().get_concept_board()
                     if df_concept is not None and len(df_concept) > 0:
                         _concept_source = 'SQLite 缓存'
                 except Exception:
@@ -2201,7 +2185,7 @@ elif page == '📡 另类数据仪表盘':
                         _concept_source = res.source
                         if HAS_SQLITE_DB:
                             try:
-                                _qi_db.upsert_concept_board(df_concept, source=res.source)
+                                get_qi_db().upsert_concept_board(df_concept, source=res.source)
                             except Exception:
                                 pass
                 except Exception:
@@ -2312,7 +2296,7 @@ elif page == '📡 另类数据仪表盘':
             _breadth_stats = None
             if HAS_SQLITE_DB:
                 try:
-                    _breadth_stats = _qi_db.get_market_breadth()
+                    _breadth_stats = get_qi_db().get_market_breadth()
                 except Exception:
                     pass
             if not _breadth_stats:
@@ -2323,7 +2307,7 @@ elif page == '📡 另类数据仪表盘':
                         _breadth_stats = res.data
                         if HAS_SQLITE_DB:
                             try:
-                                _qi_db.upsert_market_breadth(res.data, source=res.source)
+                                get_qi_db().upsert_market_breadth(res.data, source=res.source)
                             except Exception:
                                 pass
                 except Exception:
@@ -2383,7 +2367,7 @@ elif page == '📡 另类数据仪表盘':
                 # Try SQLite first
                 if HAS_SQLITE_DB:
                     try:
-                        df_margin = _qi_db.get_margin_trading()
+                        df_margin = get_qi_db().get_margin_trading()
                     except Exception:
                         pass
                 # Try 东方财富直连
@@ -2393,7 +2377,7 @@ elif page == '📡 另类数据仪表盘':
                         df_margin = fetch_margin_trading(days=30)
                         if df_margin is not None and len(df_margin) > 0 and HAS_SQLITE_DB:
                             try:
-                                _qi_db.upsert_margin_trading(df_margin)
+                                get_qi_db().upsert_margin_trading(df_margin)
                             except Exception:
                                 pass
                     except Exception:
@@ -3231,7 +3215,7 @@ elif page == '📡 信号验证中心':
                     mon = None
                     try:
                         from ml.monitor import evaluate_predictions
-                        mon = evaluate_predictions(_qi_db)
+                        mon = evaluate_predictions(get_qi_db())
                     except Exception as e:
                         st.error(f'监控计算失败: {type(e).__name__}: {e}')
                 if mon is None:
@@ -3564,9 +3548,9 @@ elif page == '📊 行业分析':
                 '军工': ['军工', '航空', '航天', '兵器', '中航', '中国卫星', '中国船舶', '中国重工', '中兵', '北方', '内蒙一机', '中航沈飞', '中航西飞', '航发'],
             }
             keywords = industry_keywords.get(industry_name, [industry_name])
-            df_spot = _qi_db.get_stock_spot()
+            df_spot = get_qi_db().get_stock_spot()
             if df_spot is None or df_spot.empty:
-                df_spot = _qi_db.get_spot_from_history_latest()
+                df_spot = get_qi_db().get_spot_from_history_latest()
             if df_spot is not None and not df_spot.empty:
                 name_col = 'name' if 'name' in df_spot.columns else ('名称' if '名称' in df_spot.columns else None)
                 if name_col:
@@ -3707,7 +3691,7 @@ elif page == '📊 行业分析':
             pe, pb, peg, pe_pct = 25.0, 2.5, 1.5, 50  # 默认值
             if HAS_SQLITE_DB:
                 try:
-                    sector_df = _qi_db.get_sector_flow()
+                    sector_df = get_qi_db().get_sector_flow()
                     if sector_df is not None and len(sector_df) > 0:
                         # 匹配当前行业
                         matched = sector_df[sector_df.apply(lambda r: industry_name in str(r.get('板块名称', r.get('板块', ''))), axis=1)]
@@ -4214,13 +4198,13 @@ elif page == '🔍 个股分析':
                     stock_context = ""
                     if HAS_SQLITE_DB:
                         try:
-                            profile = _qi_db.get_stock_profile(stock_code)
+                            profile = get_qi_db().get_stock_profile(stock_code)
                             if profile:
                                 stock_context += f"\n个股基本信息: {json.dumps(profile, ensure_ascii=False)}"
                         except Exception:
                             pass
                         try:
-                            history_df = _qi_db.get_stock_history(stock_code, days=90)
+                            history_df = get_qi_db().get_stock_history(stock_code, days=90)
                             if history_df is not None and len(history_df) > 0:
                                 latest = history_df.iloc[-1]
                                 stock_context += f"\n最新行情: 收盘价{latest.get('close','N/A')}, 涨跌幅{latest.get('pct_change', latest.get('change_pct','N/A'))}%"
@@ -4864,7 +4848,7 @@ elif page == '⚡ 智能指令':
                                     llm_config = {}
                                     if 'llm_config' in st.session_state:
                                         llm_config = st.session_state.llm_config
-                                    qi_db = _qi_db if HAS_SQLITE_DB else None
+                                    qi_db = get_qi_db()
                                     result = scheduler.execute_task(t, cache_manager=None, llm_config=llm_config, qi_db=qi_db)
                                     if result:
                                         st.success(f'✅ 执行完成')
