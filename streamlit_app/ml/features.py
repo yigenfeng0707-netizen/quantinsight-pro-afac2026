@@ -41,6 +41,7 @@ DISCLOSURE_LAG_DAYS = 90
 
 
 def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
+    """单序列 RSI（Wilder 平滑）。向量化路径见 ``_rsi_grouped``；本函数保留为逐组参考实现与单一标的调用入口。"""
     delta = close.diff()
     gain = delta.where(delta > 0, 0.0)
     loss = (-delta).where(delta < 0, 0.0)
@@ -51,25 +52,71 @@ def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
 
 
 def _macd_signal(close: pd.Series) -> pd.Series:
+    """单序列 MACD 信号（DIF-DEA，按收盘价归一）。向量化路径见 ``_macd_signal_grouped``。"""
     dif = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
     dea = dif.ewm(span=9, adjust=False).mean()
     return (dif - dea) / close  # 归一化，跨标的可比
 
 
+def _aligned(res: pd.Series, index: pd.Index) -> pd.Series:
+    """把 ``groupby().rolling()/ewm()`` 的 ``(code, 原索引)`` MultiIndex 结果去键层并对齐回原索引。
+
+    输入按 code 连续时（``get_stock_history_df`` 保证 ORDER BY code, date）去层后顺序已一致，无需重排；
+    否则 ``reindex`` 还原调用方给的行序——与改造前逐组 ``transform`` 的"输出保持输入行序"语义相同。
+    """
+    if isinstance(res.index, pd.MultiIndex):
+        res = res.reset_index(level=0, drop=True)
+    if not res.index.equals(index):
+        res = res.reindex(index)
+    return res
+
+
+def _rsi_grouped(hist: pd.DataFrame, g, period: int = 14) -> pd.Series:
+    """逐码 RSI，全程分组算子（QI-DL-024）：与 ``g["close"].transform(_rsi)`` 逐位相等。
+
+    diff 在组内进行；``delta`` 为 NaN 处（组首）``where`` 同样落 0.0，与单序列实现一致。
+    """
+    delta = g["close"].diff()
+    gain = delta.where(delta > 0, 0.0)
+    loss = (-delta).where(delta < 0, 0.0)
+    # gain / loss 不是 hist 的列：按同一分组键再分一次
+    avg_gain = _aligned(gain.groupby(hist["code"], sort=False)
+                        .ewm(alpha=1.0 / period, min_periods=period).mean(), hist.index)
+    avg_loss = _aligned(loss.groupby(hist["code"], sort=False)
+                        .ewm(alpha=1.0 / period, min_periods=period).mean(), hist.index)
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def _macd_signal_grouped(hist: pd.DataFrame, g) -> pd.Series:
+    """逐码 MACD 信号，全程分组算子（QI-DL-024）：与 ``g["close"].transform(_macd_signal)`` 逐位相等。"""
+    ema12 = _aligned(g["close"].ewm(span=12, adjust=False).mean(), hist.index)
+    ema26 = _aligned(g["close"].ewm(span=26, adjust=False).mean(), hist.index)
+    dif = ema12 - ema26
+    dea = _aligned(dif.groupby(hist["code"], sort=False).ewm(span=9, adjust=False).mean(), hist.index)
+    return (dif - dea) / hist["close"]  # 归一化，跨标的可比
+
+
 def _technical_factors(hist: pd.DataFrame) -> pd.DataFrame:
-    """逐码向量化技术因子（in-place 新列）。"""
+    """逐码技术因子（in-place 新列）。
+
+    QI-DL-024：全部改为分组算子（``groupby().pct_change()/rolling()/ewm()/shift()``），
+    不再逐码回调 Python（800 只 × 每组十余次 Rolling/Series 构造）。每个算子与改造前的逐组
+    ``transform`` **逐位相等**（同一 Cython 例程按组计算；见 tests/test_dl024_vectorize.py），
+    任何数值差异即视为回归。
+    """
     g = hist.groupby("code", sort=False)
+    idx = hist.index
     hist["Momentum_20D"] = g["close"].pct_change(20)
     hist["Momentum_60D"] = g["close"].pct_change(60)
-    hist["Turnover_20D"] = g["turnover"].transform(
-        lambda s: s.rolling(20, min_periods=10).mean())
-    roll_mean = g["close"].transform(lambda s: s.rolling(20, min_periods=10).mean())
-    roll_std = g["close"].transform(lambda s: s.rolling(20, min_periods=10).std())
+    hist["Turnover_20D"] = _aligned(g["turnover"].rolling(20, min_periods=10).mean(), idx)
+    roll_mean = _aligned(g["close"].rolling(20, min_periods=10).mean(), idx)
+    roll_std = _aligned(g["close"].rolling(20, min_periods=10).std(), idx)
     hist["Volatility_20D"] = roll_std / roll_mean
-    vol_ma5 = g["volume"].transform(lambda s: s.rolling(5, min_periods=3).mean())
+    vol_ma5 = _aligned(g["volume"].rolling(5, min_periods=3).mean(), idx)
     hist["Volume_Ratio"] = (hist["volume"] / vol_ma5 - 1.0).clip(-5, 5)
-    hist["RSI_14"] = g["close"].transform(_rsi)
-    hist["MACD_Signal"] = g["close"].transform(_macd_signal)
+    hist["RSI_14"] = _rsi_grouped(hist, g)
+    hist["MACD_Signal"] = _macd_signal_grouped(hist, g)
     return hist
 
 
@@ -103,6 +150,8 @@ def _financial_factors(hist: pd.DataFrame, db) -> pd.DataFrame:
         "net_profit_parent": ("NetProfit_Growth", "growth"),
         "gross_margin": ("Gross_Margin", "level"),
     }
+    # 左表键只算一次、3 个指标共用（QI-DL-024：原每个指标重算一遍 to_datetime(16 万行)，值逐位相同）
+    hist_keys = hist[["code", "date"]].assign(_d=pd.to_datetime(hist["date"])).sort_values("_d")
     for metric, (col, kind) in metric_map.items():
         sub = annual[annual["metric_key"] == metric].copy()
         if sub.empty:
@@ -117,13 +166,20 @@ def _financial_factors(hist: pd.DataFrame, db) -> pd.DataFrame:
             sub[col] = sub["value"]
         sub = sub.drop_duplicates(["code", "disclosure"])
         merged = pd.merge_asof(
-            hist[["code", "date"]].assign(_d=lambda x: pd.to_datetime(x["date"]))
-            .sort_values("_d"),
+            hist_keys,
             sub[["code", "disclosure", col]].rename(columns={"disclosure": "_d"})
             .sort_values("_d"),
             on="_d", by="code", direction="backward")
         hist[col] = merged[col].values
     return hist
+
+
+def _forward_return_20d(hist: pd.DataFrame) -> pd.Series:
+    """前向 20 日收益标签：逐码 ``close.shift(-20) / close - 1``。
+
+    QI-DL-024：分组 ``shift``（Cython）替代逐码 ``transform(lambda s: s.shift(-20) / s - 1.0)``，逐位相等。
+    """
+    return hist.groupby("code", sort=False)["close"].shift(-20) / hist["close"] - 1.0
 
 
 def build_feature_matrix(db, min_history: int = 120,
@@ -146,8 +202,8 @@ def build_feature_matrix(db, min_history: int = 120,
     for c in FEATURE_COLS:
         if c not in hist.columns:
             hist[c] = np.nan
-    hist["target_20d"] = hist.groupby("code")["close"].transform(
-        lambda s: s.shift(-20) / s - 1.0)
+    # 前向 20 日收益标签（QI-DL-024 分组 shift）
+    hist["target_20d"] = _forward_return_20d(hist)
 
     hist = hist.dropna(subset=["Momentum_20D", LABEL_COL])
     cnt = hist.groupby("code")["date"].transform("count")
