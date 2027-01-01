@@ -14,7 +14,7 @@ QI_PG_RO_DSN                (空)      可选只读连接串（如 qi_dataagent_
 QI_DB_BUSY_TIMEOUT_MS      5000      锁等待（busy_timeout）；QIDataDB 自身沿用历史 30s（见 from_env 参数）
 QI_STMT_READ_MS            5000      只读连接的单语句预算（progress handler 近似）
 QI_STMT_WRITE_MS           120000    写连接的单语句预算；0 = 关闭预算
-QI_AUDIT_SINK              sqlite    sqlite / sqlite+spool / null（null 仅测试环境，否则 PermanentDBError）
+QI_AUDIT_SINK              sqlite    sqlite / sqlite+spool / pg / null（null 仅测试环境，否则 PermanentDBError）
 QI_AUDIT_DB                (空)      audit.db 路径；空则 users.db 同目录
 QI_AUDIT_SPOOL_DIR         (空)      审计 spool 目录；空则 audit.db 同目录下 audit_spool/
 =========================  ========  ==========================================================
@@ -35,8 +35,9 @@ BACKENDS = (BACKEND_SQLITE, BACKEND_POSTGRES)
 
 AUDIT_SINK_SQLITE = "sqlite"
 AUDIT_SINK_COMPOSITE = "sqlite+spool"
+AUDIT_SINK_PG = "pg"
 AUDIT_SINK_NULL = "null"
-AUDIT_SINKS = (AUDIT_SINK_SQLITE, AUDIT_SINK_COMPOSITE, AUDIT_SINK_NULL)
+AUDIT_SINKS = (AUDIT_SINK_SQLITE, AUDIT_SINK_COMPOSITE, AUDIT_SINK_PG, AUDIT_SINK_NULL)
 
 DEFAULT_BUSY_TIMEOUT_MS = 5000
 DEFAULT_STMT_READ_MS = 5000
