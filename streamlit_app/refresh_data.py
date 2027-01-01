@@ -144,7 +144,8 @@ def _ensure_stock_spot_from_history(results: dict) -> None:
     """实时行情 API 失败或清洗后无数据时，用 stock_history 最新 K 线回填 stock_spot"""
     db = QIDataDB()
     try:
-        count = db._get_conn().execute("SELECT COUNT(*) FROM stock_spot").fetchone()[0]
+        with db.connection(read_only=True) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM stock_spot").fetchone()[0]
     except Exception:
         count = 0
     if count > 0:
@@ -157,7 +158,8 @@ def _ensure_stock_spot_from_history(results: dict) -> None:
         return
 
     db.upsert_stock_spot_rows(spot, source="history_latest")
-    count = db._get_conn().execute("SELECT COUNT(*) FROM stock_spot").fetchone()[0]
+    with db.connection(read_only=True) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM stock_spot").fetchone()[0]
     if count > 0:
         results["stock_spot"] = True
         print(f"  ✅ stock_spot (history 回填): {count} rows")

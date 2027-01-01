@@ -108,9 +108,9 @@ def test_lazy_init_happens_after_db_is_ready(isolated_qi_db, tmp_path):
         shutil.copyfileobj(f_in, f_out)
     assert P.ensure_qi_data_db(db_path) is True                   # 1) 先解压就位
     inst = SDL.get_qi_db()                                        # 2) 再建连建表
-    conn = inst._get_conn()
-    assert conn.execute("SELECT v FROM marker").fetchone()[0] == "real-data"
-    assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    with inst.connection() as conn:                               # 公开 API（QI-DL-015），不再用已弃用的线程本地连接
+        assert conn.execute("SELECT v FROM marker").fetchone()[0] == "real-data"
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
 
 
 def test_resolve_db_path_only_resolves_and_makes_dir(tmp_path, monkeypatch):

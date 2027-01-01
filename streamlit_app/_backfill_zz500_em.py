@@ -14,7 +14,8 @@ from features.eastmoney_direct import fetch_stock_history
 
 db = QIDataDB()
 zz = [ln.strip() for ln in (ROOT / "data" / "zz500_codes.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
-existing = set(r[0] for r in db._get_conn().execute("SELECT DISTINCT code FROM stock_history"))
+with db.connection(read_only=True) as conn:
+    existing = set(r[0] for r in conn.execute("SELECT DISTINCT code FROM stock_history"))
 todo = [c for c in zz if c not in existing]
 end = datetime.now().strftime("%Y%m%d")
 start = (datetime.now() - timedelta(days=365)).strftime("%Y%m%d")
@@ -38,5 +39,5 @@ for i, code in enumerate(todo):
     time.sleep(0.25)
 
 print(f"Done: ok={ok} fail={fail}")
-conn = db._get_conn()
-print("total stocks", conn.execute("SELECT COUNT(DISTINCT code) FROM stock_history").fetchone()[0])
+with db.connection(read_only=True) as conn:
+    print("total stocks", conn.execute("SELECT COUNT(DISTINCT code) FROM stock_history").fetchone()[0])

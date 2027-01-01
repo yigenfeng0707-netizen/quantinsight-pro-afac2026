@@ -155,12 +155,12 @@ class DataGrounder:
         # V3.11: 拉取宏观指标 (从 SQLite macro_indices 表)
         if self.qi_db is not None:
             try:
-                conn = self.qi_db._get_conn()
                 import pandas as _pd
-                macro_df = _pd.read_sql(
-                    "SELECT indicator_name, value FROM macro_indices ORDER BY date DESC",
-                    conn,
-                )
+                with self.qi_db.connection(read_only=True) as conn:
+                    macro_df = _pd.read_sql(
+                        "SELECT indicator_name, value FROM macro_indices ORDER BY date DESC",
+                        conn,
+                    )
                 if macro_df is not None and len(macro_df) > 0:
                     logger.info("宏观指标数据来源: SQLite (macro_indices)")
                     # 取每个指标最新值
@@ -362,7 +362,6 @@ class DataGrounder:
         )
 
         hits = []
-        conn = self.qi_db._get_conn()
         # 财务指标题（如"平安银行2025年年报营收"）不应回退最新行情：
         # 答案落在 financials 表，最新 K 线引用是夹带噪声（评测 CP 假阳性来源）。
         skip_latest_fallback = False
@@ -375,16 +374,17 @@ class DataGrounder:
                 )
             except Exception:
                 pass
-        for code in codes:
-            if dates:
-                for date in dates:
-                    row = conn.execute(sql_point, (code, date)).fetchone()
+        with self.qi_db.connection(read_only=True) as conn:
+            for code in codes:
+                if dates:
+                    for date in dates:
+                        row = conn.execute(sql_point, (code, date)).fetchone()
+                        if row:
+                            hits.append(dict(zip(cols, row)))
+                elif not skip_latest_fallback:
+                    row = conn.execute(sql_latest, (code,)).fetchone()
                     if row:
                         hits.append(dict(zip(cols, row)))
-            elif not skip_latest_fallback:
-                row = conn.execute(sql_latest, (code,)).fetchone()
-                if row:
-                    hits.append(dict(zip(cols, row)))
         return hits
 
     def _ground_computed_queries(self, question: str) -> list[dict]:
@@ -405,102 +405,102 @@ class DataGrounder:
         if os.environ.get("QI_DISABLE_POINT_QUERY") or os.environ.get("QI_DISABLE_COMPUTED"):
             return []
 
-        conn = self.qi_db._get_conn()
-        out = []
-
-        # T2: 区间统计（涨跌幅 / 最高价 / 最大回撤）
-        m = re.search(
-            r"(\d{6})\s*从\s*(\d{4}-\d{1,2}-\d{1,2})\s*到\s*(\d{4}-\d{1,2}-\d{1,2})\s*"
-            r"(?:的|期间的)?(区间涨跌幅|区间最高价|按收盘价的买入持有最大回撤)",
-            question,
-        )
-        if m:
-            code, start, end, kind = m.group(1), m.group(2), m.group(3), m.group(4)
-            rows = conn.execute(
-                "SELECT date, close, high FROM stock_history "
-                "WHERE code = ? AND date >= ? AND date <= ? AND close IS NOT NULL "
-                "ORDER BY date",
-                (code, start, end),
-            ).fetchall()
-            if len(rows) >= 30:
-                span = f"{code} {start}~{end}"
-                if kind == "区间涨跌幅":
-                    val = (rows[-1][1] / rows[0][1] - 1) * 100
+        with self.qi_db.connection(read_only=True) as conn:
+            out = []
+    
+            # T2: 区间统计（涨跌幅 / 最高价 / 最大回撤）
+            m = re.search(
+                r"(\d{6})\s*从\s*(\d{4}-\d{1,2}-\d{1,2})\s*到\s*(\d{4}-\d{1,2}-\d{1,2})\s*"
+                r"(?:的|期间的)?(区间涨跌幅|区间最高价|按收盘价的买入持有最大回撤)",
+                question,
+            )
+            if m:
+                code, start, end, kind = m.group(1), m.group(2), m.group(3), m.group(4)
+                rows = conn.execute(
+                    "SELECT date, close, high FROM stock_history "
+                    "WHERE code = ? AND date >= ? AND date <= ? AND close IS NOT NULL "
+                    "ORDER BY date",
+                    (code, start, end),
+                ).fetchall()
+                if len(rows) >= 30:
+                    span = f"{code} {start}~{end}"
+                    if kind == "区间涨跌幅":
+                        val = (rows[-1][1] / rows[0][1] - 1) * 100
+                        out.append({
+                            "answer": f"{round(val, 2)}",
+                            "description": f"{span} 区间涨跌幅",
+                            "date": end,
+                        })
+                    elif kind == "区间最高价":
+                        val = max(r[2] for r in rows if r[2] is not None)
+                        out.append({
+                            "answer": f"{round(val, 2)}",
+                            "description": f"{span} 区间最高价",
+                            "date": end,
+                        })
+                    else:
+                        peak, mdd = rows[0][1], 0.0
+                        for _, close, _high in rows:
+                            peak = max(peak, close)
+                            mdd = max(mdd, (peak - close) / peak)
+                        out.append({
+                            "answer": f"{round(mdd * 100, 2)}",
+                            "description": f"{span} 按收盘价买入持有最大回撤",
+                            "date": end,
+                        })
+    
+            # T4: 当日涨幅 TOP N 筛选
+            m = re.search(r"(\d{4}-\d{1,2}-\d{1,2})\s*涨幅最高的\s*(\d+)\s*只", question)
+            if m:
+                date, topn = m.group(1), int(m.group(2))
+                rows = conn.execute(
+                    "SELECT code FROM stock_history WHERE date = ? "
+                    "AND pct_change IS NOT NULL ORDER BY pct_change DESC LIMIT ?",
+                    (date, topn),
+                ).fetchall()
+                if len(rows) >= topn:
                     out.append({
-                        "answer": f"{round(val, 2)}",
-                        "description": f"{span} 区间涨跌幅",
+                        "answer": "、".join(r[0] for r in rows),
+                        "description": f"{date} 涨幅最高 {topn} 只标的（代码，按涨幅降序）",
+                        "date": date,
+                    })
+    
+            # T5: 多跳（区间涨幅 TOP5 → 平均换手率最低者 → 区间涨幅）
+            m = re.search(
+                r"在\s*(\d{4}-\d{1,2}-\d{1,2})\s*至\s*(\d{4}-\d{1,2}-\d{1,2})\s*区间内，"
+                r"区间涨幅排名前\s*(\d+)\s*的标的中，平均换手率最低的那只，其区间涨幅是多少",
+                question,
+            )
+            if m:
+                start, end, topn = m.group(1), m.group(2), int(m.group(3))
+                rows = conn.execute(
+                    "SELECT code, date, close, turnover FROM stock_history "
+                    "WHERE date >= ? AND date <= ? ORDER BY code, date",
+                    (start, end),
+                ).fetchall()
+                series: dict[str, list[tuple]] = {}
+                for code, _d, close, turn in rows:
+                    series.setdefault(code, []).append((close, turn))
+                ranked = []
+                for code, pts in series.items():
+                    if len(pts) < 30 or any(c is None for c, _t in pts):
+                        continue
+                    turns = [t for _c, t in pts if t is not None]
+                    if not turns:
+                        continue
+                    ret = pts[-1][0] / pts[0][0] - 1
+                    ranked.append((code, ret, sum(turns) / len(turns)))
+                if len(ranked) >= topn:
+                    top = sorted(ranked, key=lambda x: x[1], reverse=True)[:topn]
+                    pick = min(top, key=lambda x: x[2])
+                    out.append({
+                        "answer": f"{round(pick[1] * 100, 2)}",
+                        "description": (
+                            f"{start}~{end} 区间涨幅 TOP{topn} 中平均换手率最低者为 "
+                            f"{pick[0]}，其区间涨幅"
+                        ),
                         "date": end,
                     })
-                elif kind == "区间最高价":
-                    val = max(r[2] for r in rows if r[2] is not None)
-                    out.append({
-                        "answer": f"{round(val, 2)}",
-                        "description": f"{span} 区间最高价",
-                        "date": end,
-                    })
-                else:
-                    peak, mdd = rows[0][1], 0.0
-                    for _, close, _high in rows:
-                        peak = max(peak, close)
-                        mdd = max(mdd, (peak - close) / peak)
-                    out.append({
-                        "answer": f"{round(mdd * 100, 2)}",
-                        "description": f"{span} 按收盘价买入持有最大回撤",
-                        "date": end,
-                    })
-
-        # T4: 当日涨幅 TOP N 筛选
-        m = re.search(r"(\d{4}-\d{1,2}-\d{1,2})\s*涨幅最高的\s*(\d+)\s*只", question)
-        if m:
-            date, topn = m.group(1), int(m.group(2))
-            rows = conn.execute(
-                "SELECT code FROM stock_history WHERE date = ? "
-                "AND pct_change IS NOT NULL ORDER BY pct_change DESC LIMIT ?",
-                (date, topn),
-            ).fetchall()
-            if len(rows) >= topn:
-                out.append({
-                    "answer": "、".join(r[0] for r in rows),
-                    "description": f"{date} 涨幅最高 {topn} 只标的（代码，按涨幅降序）",
-                    "date": date,
-                })
-
-        # T5: 多跳（区间涨幅 TOP5 → 平均换手率最低者 → 区间涨幅）
-        m = re.search(
-            r"在\s*(\d{4}-\d{1,2}-\d{1,2})\s*至\s*(\d{4}-\d{1,2}-\d{1,2})\s*区间内，"
-            r"区间涨幅排名前\s*(\d+)\s*的标的中，平均换手率最低的那只，其区间涨幅是多少",
-            question,
-        )
-        if m:
-            start, end, topn = m.group(1), m.group(2), int(m.group(3))
-            rows = conn.execute(
-                "SELECT code, date, close, turnover FROM stock_history "
-                "WHERE date >= ? AND date <= ? ORDER BY code, date",
-                (start, end),
-            ).fetchall()
-            series: dict[str, list[tuple]] = {}
-            for code, _d, close, turn in rows:
-                series.setdefault(code, []).append((close, turn))
-            ranked = []
-            for code, pts in series.items():
-                if len(pts) < 30 or any(c is None for c, _t in pts):
-                    continue
-                turns = [t for _c, t in pts if t is not None]
-                if not turns:
-                    continue
-                ret = pts[-1][0] / pts[0][0] - 1
-                ranked.append((code, ret, sum(turns) / len(turns)))
-            if len(ranked) >= topn:
-                top = sorted(ranked, key=lambda x: x[1], reverse=True)[:topn]
-                pick = min(top, key=lambda x: x[2])
-                out.append({
-                    "answer": f"{round(pick[1] * 100, 2)}",
-                    "description": (
-                        f"{start}~{end} 区间涨幅 TOP{topn} 中平均换手率最低者为 "
-                        f"{pick[0]}，其区间涨幅"
-                    ),
-                    "date": end,
-                })
         return out
 
     def _ground_financial_queries(self, question: str) -> list[dict]:
