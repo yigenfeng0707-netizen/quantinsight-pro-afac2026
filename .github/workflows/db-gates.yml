@@ -99,7 +99,8 @@ jobs:
           TZ: Asia/Shanghai
           PYTHONIOENCODING: utf-8
         run: |
-          python -m pytest tests/test_pg_repository_integration.py tests/test_dialect_shim.py \
+          python -m pytest tests/test_pg_shadow_integration.py \
+            tests/test_pg_repository_integration.py tests/test_dialect_shim.py \
             -q -p no:cacheprovider --tb=short
 
       - name: Upload logs
