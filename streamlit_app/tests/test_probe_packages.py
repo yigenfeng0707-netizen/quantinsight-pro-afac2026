@@ -26,9 +26,9 @@ def probe_env():
 
 def test_requirement_names_parses_real_requirements(probe_env):
     names = probe_env.requirement_names()
-    # 真实 requirements.txt：17 个直接依赖，注释行与版本约束都被剥掉
-    assert len(names) == 17 and len(set(names)) == 17
-    for must in ("pandas", "numpy", "streamlit", "scikit-learn", "python-docx"):
+    # 真实 requirements.txt：18 个直接依赖（QI-DL-017 钉版后 pyarrow 升为直接依赖），注释行与版本约束都被剥掉
+    assert len(names) == 18 and len(set(names)) == 18
+    for must in ("pandas", "numpy", "pyarrow", "streamlit", "scikit-learn", "python-docx"):
         assert must in names
 
 
@@ -68,7 +68,9 @@ def test_package_versions_reads_installed_metadata_without_import(probe_env, mon
     # 直接依赖 + 契约相关传递依赖都在清单里，顺序：requirements 顺序在前，extras 在后
     for must in ("pandas", "numpy", "streamlit", "pyarrow", "scipy", "tzdata"):
         assert must in pk
-    assert list(pk)[-3:] == ["pyarrow", "scipy", "tzdata"]
+    assert list(pk)[-2:] == ["scipy", "tzdata"]
+    # pyarrow 已钉版为直接依赖（QI-DL-017）：由 requirements 段回报，不再是 extras
+    assert "pyarrow" in probe_env.requirement_names()
     # 本 venv 装了 pandas / numpy / pyarrow / streamlit：版本串非空且形如 x.y.z
     for name in ("pandas", "numpy", "pyarrow", "streamlit"):
         assert isinstance(pk[name], str) and pk[name].count(".") >= 1, (name, pk[name])
@@ -89,7 +91,7 @@ def test_probe_output_carries_env_block_without_mnt(probe_env, tmp_path, monkeyp
     line = [ln for ln in capsys.readouterr().out.splitlines()
             if ln.startswith("[probe_env] ") and '"probe_version"' in ln][-1]
     result = json.loads(line[len("[probe_env] "):])
-    assert result["probe_version"] == probe_env.PROBE_VERSION == 2
+    assert result["probe_version"] == probe_env.PROBE_VERSION == 3
     assert result["skipped"]
     env = result["env"]
     assert env["packages"]["pandas"] and env["packages"]["pyarrow"]

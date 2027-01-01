@@ -1,6 +1,12 @@
-streamlit>=1.28.0
-pandas>=2.0.0
-numpy>=1.24.0
+# ---- 数据契约工具链：钉死（QI-DL-017）----
+# 依据 2027-01-01 首次重建探针回报的镜像内实际版本（与 CI 完全一致）：pandas 3.1.2 / numpy 2.4.6 /
+# pyarrow 26.0.1 / streamlit 1.69.0。read_sql 的 dtype、Parquet 往返、G7 契约基线（tests/contracts/）
+# 都绑定这组版本——升级任一项须同步重生成 3.1 键的契约并复核金标锁。
+streamlit==1.69.0
+pandas==3.1.2
+numpy==2.4.6
+pyarrow==26.0.1
+# ---- 其余依赖：保持下限约束 ----
 plotly>=5.17.0
 akshare>=1.12.0
 matplotlib>=3.7.0
