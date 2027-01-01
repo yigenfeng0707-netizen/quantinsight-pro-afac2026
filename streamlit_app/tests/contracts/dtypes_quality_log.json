@@ -1,0 +1,31 @@
+{
+  "table": "quality_log",
+  "columns": [
+    "id",
+    "ts",
+    "overall",
+    "details_json"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 2,
+  "pandas": {
+    "2.3": {
+      "id": "int64",
+      "ts": "object",
+      "overall": "object",
+      "details_json": "object"
+    },
+    "3.0": {
+      "id": "int64",
+      "ts": "str",
+      "overall": "str",
+      "details_json": "str"
+    },
+    "3.1": {
+      "id": "int64",
+      "ts": "str",
+      "overall": "str",
+      "details_json": "str"
+    }
+  }
+}

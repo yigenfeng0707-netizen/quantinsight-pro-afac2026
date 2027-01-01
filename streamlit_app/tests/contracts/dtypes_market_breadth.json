@@ -1,0 +1,43 @@
+{
+  "table": "market_breadth",
+  "columns": [
+    "date",
+    "limit_up",
+    "limit_down",
+    "up_count",
+    "down_count",
+    "flat_count",
+    "total"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 0,
+  "pandas": {
+    "2.3": {
+      "date": "object",
+      "limit_up": "object",
+      "limit_down": "object",
+      "up_count": "object",
+      "down_count": "object",
+      "flat_count": "object",
+      "total": "object"
+    },
+    "3.0": {
+      "date": "object",
+      "limit_up": "object",
+      "limit_down": "object",
+      "up_count": "object",
+      "down_count": "object",
+      "flat_count": "object",
+      "total": "object"
+    },
+    "3.1": {
+      "date": "object",
+      "limit_up": "object",
+      "limit_down": "object",
+      "up_count": "object",
+      "down_count": "object",
+      "flat_count": "object",
+      "total": "object"
+    }
+  }
+}

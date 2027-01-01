@@ -1,0 +1,27 @@
+{
+  "table": "stock_profile",
+  "columns": [
+    "code",
+    "data_json",
+    "updated_at"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 1,
+  "pandas": {
+    "2.3": {
+      "code": "object",
+      "data_json": "object",
+      "updated_at": "object"
+    },
+    "3.0": {
+      "code": "str",
+      "data_json": "str",
+      "updated_at": "str"
+    },
+    "3.1": {
+      "code": "str",
+      "data_json": "str",
+      "updated_at": "str"
+    }
+  }
+}

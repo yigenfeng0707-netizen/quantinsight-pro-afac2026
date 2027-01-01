@@ -1,0 +1,31 @@
+{
+  "table": "macro_indices",
+  "columns": [
+    "id",
+    "date",
+    "indicator_name",
+    "value"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 0,
+  "pandas": {
+    "2.3": {
+      "id": "object",
+      "date": "object",
+      "indicator_name": "object",
+      "value": "object"
+    },
+    "3.0": {
+      "id": "object",
+      "date": "object",
+      "indicator_name": "object",
+      "value": "object"
+    },
+    "3.1": {
+      "id": "object",
+      "date": "object",
+      "indicator_name": "object",
+      "value": "object"
+    }
+  }
+}
