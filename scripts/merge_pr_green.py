@@ -88,13 +88,30 @@ def evaluate(pr: dict, required: list[str]) -> tuple[str, str]:
     return "merge", f"全部 {len(roll)} 项 check SUCCESS（head {pr['headRefOid'][:7]}）"
 
 
+def head_rollup(repo: str, head: str) -> list[dict]:
+    """只返回指定 commit ``head`` 的 check-runs（转成 ``evaluate`` 需要的 CheckRun 形状）。"""
+    data = gh_json("api", f"repos/{repo}/commits/{head}/check-runs?per_page=100")
+    out = []
+    for r in data.get("check_runs", []):
+        out.append({
+            "name": r.get("name"),
+            "status": (r.get("status") or "").upper(),
+            "conclusion": (r["conclusion"] or "").upper() if r.get("conclusion") else None,
+        })
+    return out
+
+
 def merge_when_green(repo: str, num: int, required: list[str], timeout_min: float, dry_run: bool) -> str | None:
     """轮询到 verdict 确定或超时；返回 merge commit sha（dry-run 时为 head sha）。"""
     deadline = time.monotonic() + timeout_min * 60
     last = ""
     while True:
         pr = gh_json("pr", "view", str(num), "--repo", repo, "--json",
-                     "state,baseRefName,headRefOid,statusCheckRollup")
+                     "state,baseRefName,headRefOid")
+        # 2027-01-01 实测竞态：push 后 5s 内 PR.statusCheckRollup 仍返回上一 head 的 check 结果，
+        # 会把新提交误判为 FAILURE reject（或反之用旧 SUCCESS 评估新 head）。
+        # 改为按当前 headRefOid 精确拉取该提交的 check-runs，只评估当前 head 的检查。
+        pr["statusCheckRollup"] = head_rollup(repo, pr["headRefOid"])
         verdict, note = evaluate(pr, required)
         if note != last:
             log(f"{verdict}: {note}")
