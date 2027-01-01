@@ -1334,4 +1334,12 @@ def _get_llm_config():
         cfg = _pick(*args)
         if cfg:
             return cfg
+    # QI-DL-042：生产凭据经 Studio Secrets 注入环境变量（secrets.toml 不再进入公开仓库）→ 回退环境链
+    try:
+        from ai.llm_env_config import pick_env_llm_config
+        env_cfg = pick_env_llm_config()
+        if env_cfg:
+            return env_cfg
+    except Exception:
+        pass
     return None
