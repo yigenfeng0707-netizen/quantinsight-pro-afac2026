@@ -173,8 +173,9 @@ jobs:
           ua="Mozilla/5.0"
           # 期望的明文变量（KEY=VALUE|描述），一行一个；增删改只改这里。
           desired() {
-            echo "QI_PERSIST=snapshot|持久化快照到 /mnt/workspace：启动即拍基线+每 60s 备份 users.db/audit.db，重启时若更新则还原（E1/E2/E4/E5 已实证，QI-DL-012/022）"
-            echo "QI_SNAP_INTERVAL=60|周期快照间隔秒数：默认 60s 收敛 RPO（E7 非优雅退出末次快照不生效的兜底）"
+            echo "QI_PERSIST=snapshot|持久化快照到 /mnt/workspace：启动即拍基线+变化驱动（写入即拍 dirty）+每 60s 周期备份 users.db/audit.db，重启时若更新则还原（E1/E2/E4/E5 已实证，QI-DL-012/022）"
+            echo "QI_SNAP_INTERVAL=60|周期快照间隔秒数：默认 60s 兜底（无写入时保持 manifest 新鲜度）"
+            echo "QI_SNAP_CHECK_INTERVAL=5|变化检测间隔秒数：5s 检查 users.db/audit.db（含 -wal）指纹，有变动即拍 dirty 快照，把 RPO 压到秒级（不依赖停机信号）"
           }
           current=$(curl -s -H "$auth" -A "$ua" "$base")
           if ! echo "$current" | jq -e '.success == true' >/dev/null 2>&1; then
