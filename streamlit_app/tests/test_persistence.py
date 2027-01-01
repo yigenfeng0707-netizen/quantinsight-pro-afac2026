@@ -463,6 +463,60 @@ def test_snap_interval_default_60(monkeypatch):
         assert P.snap_interval() == 60.0
 
 
+def test_snap_check_interval_default_5(monkeypatch):
+    monkeypatch.delenv("QI_SNAP_CHECK_INTERVAL", raising=False)
+    assert P.snap_check_interval() == 5.0
+    monkeypatch.setenv("QI_SNAP_CHECK_INTERVAL", "2.5")
+    assert P.snap_check_interval() == 2.5
+    for bad in ("0", "-1", "abc"):
+        monkeypatch.setenv("QI_SNAP_CHECK_INTERVAL", bad)
+        assert P.snap_check_interval() == 5.0
+
+
+def test_snapshot_service_dirty_snapshot_on_write(tmp_path):
+    """变化驱动：写入后 <= check_interval 级拍 reason=dirty（远小于周期 interval）；无变动不拍 dirty。"""
+    local = tmp_path / "users.db"
+    _make_db(local, rows=3)
+    snap_dir = tmp_path / "snap"
+    svc = P.SnapshotService({"users": local}, snap_dir, interval=3600, check_interval=0.15)
+    try:
+        svc.start()
+        mpath = snap_dir / "users.manifest.json"
+        deadline = time.monotonic() + 5.0
+        m = None
+        while time.monotonic() < deadline:
+            if mpath.is_file():
+                m = json.loads(mpath.read_text(encoding="utf-8"))
+                if m.get("reason") == "startup":
+                    break
+            time.sleep(0.05)
+        assert m is not None and m["reason"] == "startup" and m["tables"]["users"] == 3
+
+        # 无变动：等待若干 check tick 不应出现 dirty（interval=3600 → 也不会 periodic）
+        time.sleep(0.8)
+        m = json.loads(mpath.read_text(encoding="utf-8"))
+        assert m["reason"] == "startup" and m["tables"]["users"] == 3
+
+        # 写入一行（WAL 下先改 -wal；关闭时 checkpoint 改 main）→ dirty 快照
+        t0 = time.monotonic()
+        conn = sqlite3.connect(str(local))
+        conn.execute("INSERT INTO users (name) VALUES ('dirty_row')")
+        conn.commit()
+        conn.close()
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            m = json.loads(mpath.read_text(encoding="utf-8"))
+            if m.get("reason") == "dirty" and m.get("tables", {}).get("users") == 4:
+                break
+            time.sleep(0.05)
+        assert m["reason"] == "dirty" and m["tables"]["users"] == 4
+        assert time.monotonic() - t0 < 4.0  # 远小于 interval=3600，证明确为变化驱动而非周期触发
+    finally:
+        atexit.unregister(svc.final_snapshot)
+        svc.stop()
+        svc._thread.join(timeout=2.0)
+
+
 def test_snapshot_service_startup_and_periodic_snapshots(tmp_path):
     local = tmp_path / "users.db"
     _make_db(local, rows=3)
