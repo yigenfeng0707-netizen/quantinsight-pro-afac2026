@@ -429,6 +429,20 @@ def test_start_snapshot_service_disabled_by_default(tmp_path, monkeypatch):
     assert P.get_snapshot_service() is None
 
 
+def test_start_snapshot_service_enables_info_logging(service_env):
+    """容器日志可见性：root 默认 WARNING，快照服务的 INFO 行默认不可见；
+    start_snapshot_service 把本模块 logger 调到 INFO（便于从容器日志核对 dirty/startup/periodic）。"""
+    import logging
+    old = P.logger.level
+    P.logger.setLevel(logging.WARNING)
+    try:
+        svc = P.start_snapshot_service()
+        assert svc is not None
+        assert P.logger.level == logging.INFO
+    finally:
+        P.logger.setLevel(old)
+
+
 def test_snapshot_service_starts_once_per_process(service_env):
     s1 = P.start_snapshot_service()
     s2 = P.start_snapshot_service()
