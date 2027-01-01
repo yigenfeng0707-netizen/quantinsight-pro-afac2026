@@ -10,6 +10,7 @@
 =========================  ========  ==========================================================
 QI_DB_BACKEND              sqlite    sqlite / postgres（本波只实现 sqlite；postgres 为枚举预留）
 QI_PG_DSN                   (空)      postgres 后端的连接串（postgresql+psycopg://…，经 Studio Secrets 注入；sqlite 忽略）
+QI_PG_RO_DSN                (空)      可选只读连接串（如 qi_dataagent_ro 角色）；未设则只读池复用 QI_PG_DSN（QI-DL-035）
 QI_DB_BUSY_TIMEOUT_MS      5000      锁等待（busy_timeout）；QIDataDB 自身沿用历史 30s（见 from_env 参数）
 QI_STMT_READ_MS            5000      只读连接的单语句预算（progress handler 近似）
 QI_STMT_WRITE_MS           120000    写连接的单语句预算；0 = 关闭预算
@@ -83,6 +84,7 @@ class DBSettings:
     users_path: Optional[Path] = None
     audit_db_path: Optional[Path] = None
     pg_dsn: Optional[str] = field(default=None, repr=False)   # 含口令：不进 repr（postgres 后端连接串，QI_PG_DSN）
+    pg_ro_dsn: Optional[str] = field(default=None, repr=False)  # 可选只读角色 DSN（QI_PG_RO_DSN，QI-DL-035）
     audit_sink: str = AUDIT_SINK_SQLITE
     busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS
     stmt_read_ms: int = DEFAULT_STMT_READ_MS
@@ -106,6 +108,7 @@ class DBSettings:
             users_path=Path(resolve_users_db_path()),
             audit_db_path=resolve_audit_db_path(),
             pg_dsn=_env_str("QI_PG_DSN") or None,
+            pg_ro_dsn=_env_str("QI_PG_RO_DSN") or None,
             audit_sink=sink,
             busy_timeout_ms=max(0, _env_int("QI_DB_BUSY_TIMEOUT_MS", busy_timeout_default)),
             stmt_read_ms=max(0, _env_int("QI_STMT_READ_MS", DEFAULT_STMT_READ_MS)),

@@ -12,6 +12,7 @@ on:
       - 'deploy/pg/**'
       - 'streamlit_app/db/**'
       - 'streamlit_app/tests/test_pg_repository_integration.py'
+      - 'streamlit_app/tests/test_pg_pool_integration.py'
       - 'streamlit_app/data/qi_data.db'
       - 'streamlit_app/data/users.db'
       - '.github/workflows/db-gates.yml'
@@ -21,6 +22,7 @@ on:
       - 'deploy/pg/**'
       - 'streamlit_app/db/**'
       - 'streamlit_app/tests/test_pg_repository_integration.py'
+      - 'streamlit_app/tests/test_pg_pool_integration.py'
       - 'streamlit_app/data/qi_data.db'
       - 'streamlit_app/data/users.db'
       - '.github/workflows/db-gates.yml'
@@ -101,6 +103,7 @@ jobs:
         run: |
           python -m pytest tests/test_pg_shadow_integration.py \
             tests/test_pg_repository_integration.py tests/test_dialect_shim.py \
+            tests/test_pg_pool_integration.py \
             -q -p no:cacheprovider --tb=short
 
       - name: Upload logs
