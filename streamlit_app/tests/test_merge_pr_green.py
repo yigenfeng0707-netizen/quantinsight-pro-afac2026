@@ -56,6 +56,26 @@ def test_unregistered_checks_wait(gate):
     assert gate.evaluate(_pr(None), REQ)[0] == "wait"
 
 
+def test_head_rollup_reads_only_given_head_and_normalizes(gate, monkeypatch):
+    seen = {}
+
+    def fake_gh(*args):
+        seen["args"] = args
+        return {"check_runs": [
+            {"name": "unit-tests", "status": "completed", "conclusion": "success"},
+            {"name": "pg-migration", "status": "in_progress", "conclusion": None},
+        ]}
+
+    monkeypatch.setattr(gate, "gh_json", fake_gh)
+    roll = gate.head_rollup("owner/repo", "deadbeef123")
+    assert "/commits/deadbeef123/check-runs" in seen["args"][1]
+    assert roll == [
+        {"name": "unit-tests", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        {"name": "pg-migration", "status": "IN_PROGRESS", "conclusion": None},
+    ]
+    assert gate.evaluate(_pr(roll), ["unit-tests", "pg-migration"])[0] == "wait"
+
+
 def test_missing_required_check_waits(gate):
     verdict, note = gate.evaluate(_pr([_run("production-check", "SUCCESS")]), REQ)
     assert verdict == "wait" and "unit-tests" in note
