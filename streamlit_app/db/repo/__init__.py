@@ -7,6 +7,7 @@
 - ``base.Repository``   读 / 写上下文（ro AUTOCOMMIT；rw ``BEGIN IMMEDIATE``）
 - ``meta.MetaRepository``   ``data_meta`` 新鲜度 + ``quality_log``
 - ``predictions.PredictionsRepository``   ``predictions_log``（幂等键 (model_id, code, asof_date)）
+- ``fundamentals.FundamentalsRepository``   ``stock_profile`` + ``financials``
 
 SQL 一律 ``text()`` + ``:name`` 参数——sqlite3 原生同样认 ``:name``，同一份 SQL 字符串在迁移期
 可被裸连接路径复用；方言差异（``last_insert_rowid()`` / ``DATE()`` / ``INSERT OR REPLACE`` / ``sqlite_master`` …）
@@ -14,8 +15,10 @@ SQL 一律 ``text()`` + ``:name`` 参数——sqlite3 原生同样认 ``:name``�
 """
 
 from db.repo.base import Repository  # noqa: F401
+from db.repo.fundamentals import FundamentalsRepository  # noqa: F401
 from db.repo.meta import MetaRepository  # noqa: F401
 from db.repo.predictions import (PREDLOG_UNIQUE_INDEX, PredictionsRepository,  # noqa: F401
                                  has_unique_index)
 
-__all__ = ["Repository", "MetaRepository", "PredictionsRepository", "PREDLOG_UNIQUE_INDEX", "has_unique_index"]
+__all__ = ["Repository", "MetaRepository", "PredictionsRepository", "FundamentalsRepository",
+           "PREDLOG_UNIQUE_INDEX", "has_unique_index"]
