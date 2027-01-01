@@ -28,7 +28,7 @@ HEADER_BG = "0A0E27"
 ROW_ALT = "E8F4FC"
 PROJECT_ID = "2026FINTECH-FINT-0093"
 PLATFORM_ID = "20260110040"
-DEMO_URL = "https://3blue1brownlab.cn"
+DEMO_URL = "https://gsym236998-quantinsight-pro.ms.show"
 
 
 def shade(cell, color: str) -> None:
@@ -322,7 +322,7 @@ def generate_docx(charts: dict) -> Path:
         ],
         [3, 3, 10],
     )
-    body(doc, "联系人：冯亦根 ceo@3blue1brownlab.cn · 王宇寒 cto@3blue1brownlab.cn")
+    body(doc, "联系人：冯亦根 · 王宇寒")
 
     SUB.mkdir(parents=True, exist_ok=True)
     doc.save(DOCX_OUT)
@@ -449,7 +449,7 @@ footer {{ text-align:center; color:#666; font-size:.85rem; margin-top:24px; }}
 </div>
 </section>
 
-<footer>编制日期 {datetime.now():%Y年%m月%d日} · 冯亦根 ceo@3blue1brownlab.cn · 王宇寒 cto@3blue1brownlab.cn</footer>
+<footer>编制日期 {datetime.now():%Y年%m月%d日} · 冯亦根 · 王宇寒</footer>
 </div>
 </body>
 </html>"""

@@ -2,7 +2,7 @@
 ## 让 AI 可解释，让投资更可信
 
 > **AI 驱动的另类数据量化投研平台** ｜ AFAC2026 金融智能创新大赛 · 初创组
-> 项目编号：2026FINTECH-FINT-0093 ｜ 产品 Demo：https://3blue1brownlab.cn
+> 项目编号：2026FINTECH-FINT-0093 ｜ 产品 Demo：https://gsym236998-quantinsight-pro.ms.show
 > 团队：冯亦根（CEO）· 王宇寒（CTO）· 官馨（CFO）· 梁理智（CMO）
 
 ---
@@ -121,7 +121,7 @@ quantinsight-deploy/
 ## 🚀 快速开始
 
 ### 在线体验
-访问 **https://3blue1brownlab.cn**（HTTPS + Let's Encrypt SSL）
+访问 **https://gsym236998-quantinsight-pro.ms.show**（魔搭创空间 ModelScope Docker · Streamlit :7860）
 
 ### 本地运行
 ```bash
@@ -177,7 +177,7 @@ npm install && npm run render
 
 ## 🤝 联系方式
 
-- **官方网站**：https://3blue1brownlab.cn
+- **在线 Demo**：https://gsym236998-quantinsight-pro.ms.show
 - **项目负责人**：冯亦根（CEO）
 - **推荐单位**：杭州永字资产管理有限公司
 
@@ -197,6 +197,6 @@ npm install && npm run render
 
 > **让 AI 可解释，让投资更可信**——
 > 我们在 AFAC2026，等您的好消息。
-> https://3blue1brownlab.cn
+> https://gsym236998-quantinsight-pro.ms.show
 
 > **README V2 · 2026-07-08** ｜ T35 数据修正 · 创·在上海 已归档独立项目 · 无 开源社区合作 引用

@@ -65,10 +65,12 @@ def health_check(url: str) -> dict:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
+        # 魔搭 CDN 拦截非浏览器 UA（与 deploy/keepalive 探测一致），需显式带浏览器 UA
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (QuantInsight smoke test)"})
         kw = {"timeout": 20}
         if url.startswith("https"):
             kw["context"] = ctx
-        r = urllib.request.urlopen(url, **kw)
+        r = urllib.request.urlopen(req, **kw)
         body = r.read(200).decode("utf-8", "replace")
         return {"url": url, "status": "PASS" if r.status == 200 else "FAIL", "body": body}
     except Exception as e:
@@ -81,8 +83,7 @@ def main():
         "pytest": run_pytest(),
         "imports": import_smoke(),
         "health": [
-            health_check("https://3blue1brownlab.cn/_stcore/health"),
-            health_check("http://47.76.46.88/_stcore/health"),
+            health_check("https://gsym236998-quantinsight-pro.ms.show/_stcore/health"),
         ],
     }
     imp_fail = [x for x in report["imports"] if x["status"] == "FAIL"]

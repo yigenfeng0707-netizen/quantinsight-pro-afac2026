@@ -8,7 +8,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const BASE = process.argv[2] || "https://3blue1brownlab.cn";
+const BASE = process.argv[2] || "https://gsym236998-quantinsight-pro.ms.show";
 const USER = "admin";
 const PASS = process.env.TEST_ADMIN_PASS;
 const OUT = path.join(__dirname, "..", "submission", "04_测试报告");
