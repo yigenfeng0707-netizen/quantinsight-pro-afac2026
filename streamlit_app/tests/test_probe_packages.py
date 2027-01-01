@@ -102,7 +102,7 @@ def test_probe_output_carries_env_block_without_mnt(probe_env, tmp_path, monkeyp
     line = [ln for ln in capsys.readouterr().out.splitlines()
             if ln.startswith("[probe_env] ") and '"probe_version"' in ln][-1]
     result = json.loads(line[len("[probe_env] "):])
-    assert result["probe_version"] == probe_env.PROBE_VERSION == 4
+    assert result["probe_version"] == probe_env.PROBE_VERSION == 5
     # QI_* 运行开关白名单回报：证明 Studio 平台变量真的进了容器（只回报白名单内的键）
     assert isinstance(result["env"]["flags"], dict)
     assert set(result["env"]["flags"]) <= set(probe_env.QI_FLAG_KEYS)

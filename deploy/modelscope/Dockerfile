@@ -29,7 +29,9 @@ COPY . .
 RUN sed -i 's/\r$//' /app/entrypoint.sh
 
 # 财报引导开关：app 启动线程检测到该 ENV 时后台拉取 financials（幂等，失败静默）
+# TZ=Asia/Shanghai（QI-DL-034）：容器本地时间与 PG 会话/列时区一致，naive 时间戳口径不漂
 ENV QI_FIN_BOOTSTRAP=1
+ENV TZ=Asia/Shanghai
 # 持久化快照（QI-DL-012）默认关闭（QI_PERSIST 未设 = none，与此前行为一致）；
 # 探针实证 /mnt/workspace 可用后再由平台环境变量开启 QI_PERSIST=snapshot。
 
