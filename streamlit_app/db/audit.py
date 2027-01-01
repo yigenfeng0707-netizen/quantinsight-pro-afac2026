@@ -19,6 +19,11 @@ sink 语义（``AuditSink`` Protocol：``emit(ev, *, budget_ms=None) -> bool``�
 - ``SqliteAuditSink``：独立 ``audit.db``（``QI_AUDIT_DB`` 可覆盖），表 ``audit_event``，
   ``event_id`` PRIMARY KEY 幂等；**append-only**：触发器拒绝 UPDATE / DELETE（sqlite 无 TRUNCATE 语句）。
   写入用 ``INSERT ... ON CONFLICT(event_id) DO NOTHING``——**禁 ``OR IGNORE``**，它会吞掉所有约束错误。
+- ``PgAuditSink``（QI-DL-037）：PG 表 ``audit.event_log``（``deploy/pg/01_schema.sql`` 由 ``qi_owner``
+  建表与触发器，sink 自身**不跑 DDL**），同样 ``ON CONFLICT (event_id) DO NOTHING`` 幂等 + append-only
+  触发器拒 UPDATE/DELETE/TRUNCATE；复用进程级 ``get_engine`` 的 rw 连接池，不在其上叠池；缺 ``pg_dsn``
+  直接抛 ``PermanentDBError``（绝不静默退回临时本地盘）。
+  注意：PG 的 ``audit.audit_log`` 是 DataAgent 问答审计专用表（列与 FK 不同），与通用事件表分表。
 - ``SpoolAuditSink``：事件 JSON 落 ``audit_spool/<event_id>.json``，仅诊断，**不算已写**。
 - ``CompositeAuditSink(primary, spool)``：先 spool 再 primary，结果以 primary 为准。
 - ``NullSink``：仅测试；``get_audit_sink()`` 在非测试环境遇到 ``null`` 配置抛 ``PermanentDBError``。
@@ -41,8 +46,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Protocol, runtime_checkable
 
-from db.config import (AUDIT_SINK_COMPOSITE, AUDIT_SINK_NULL, AUDIT_SINK_SQLITE, DBSettings,
-                       is_test_env, resolve_audit_db_path, resolve_audit_spool_dir, validate_audit_sink)
+from db.config import (AUDIT_SINK_COMPOSITE, AUDIT_SINK_NULL, AUDIT_SINK_PG, AUDIT_SINK_SQLITE,
+                       BACKEND_POSTGRES, DBSettings, is_test_env, resolve_audit_db_path,
+                       resolve_audit_spool_dir, validate_audit_sink)
 from db.errors import ConstraintRejected, DBError, PermanentDBError, TransientDBError, classify
 
 logger = logging.getLogger(__name__)
@@ -251,6 +257,60 @@ class SqliteAuditSink:
         return [dict(r) for r in rows]
 
 
+_PG_INSERT_SQL = (
+    "INSERT INTO audit.event_log (event_id, ts, actor, action, resource, outcome, detail_json, schema_v) "
+    "VALUES (:event_id, CAST(:ts AS timestamptz), :actor, :action, :resource, :outcome, :detail_json, :schema_v) "
+    "ON CONFLICT (event_id) DO NOTHING"
+)
+
+
+class PgAuditSink:
+    """PostgreSQL ``audit.event_log`` append-only sink（QI-DL-037）。
+
+    - 复用进程级 ``get_engine`` 的 SA rw QueuePool（或通过 ``engine`` 显式注入测试引擎），不另建池。
+    - 每次写入在事务内 ``set_config('statement_timeout', ..., true)`` 限定剩余预算（≤30s），提交后自动失效。
+    - 把 SA 包裹的数据库异常还原为原始驱动异常（``.orig``）再交给 ``classify``，确保 SQLSTATE 分类准确。
+    """
+
+    def __init__(self, settings: Optional[DBSettings] = None, *, dsn: Optional[str] = None, engine=None):
+        st = settings or DBSettings.from_env()
+        pg_dsn = dsn or st.pg_dsn
+        if engine is None and not pg_dsn:
+            raise PermanentDBError("PgAuditSink 需要 QI_PG_DSN（或显式注入 engine）；拒绝退回临时本地盘审计")
+        self.settings = replace(st, backend=BACKEND_POSTGRES, pg_dsn=pg_dsn)
+        self._engine = engine
+        self.attempts = 0
+
+    def _sa_engine(self):
+        if self._engine is None:
+            from db.engine import get_engine
+            self._engine = get_engine(self.settings).sa(read_only=False)
+        return self._engine
+
+    def _emit_once(self, ev: AuditEvent, *, budget_ms: Optional[int] = None) -> bool:
+        from sqlalchemy import text
+        from db.engine import PG_RW_STMT_TIMEOUT_MAX_MS
+
+        self.attempts += 1
+        params = dict(zip(_COLUMNS, ev.to_row()))
+        try:
+            with self._sa_engine().begin() as conn:
+                if budget_ms is not None and int(budget_ms) > 0:
+                    ms = min(int(budget_ms), PG_RW_STMT_TIMEOUT_MAX_MS)
+                    conn.execute(text("SELECT set_config('statement_timeout', :ms, true)"), {"ms": str(ms)})
+                conn.execute(text(_PG_INSERT_SQL), params)
+            return True
+        except Exception as e:  # noqa: BLE001 - 统一解包给 emit_with_retry 的 classify
+            orig = getattr(e, "orig", None)
+            if orig is not None:
+                raise orig from e
+            raise
+
+    # -- Protocol -----------------------------------------------------------
+    def emit(self, ev: AuditEvent, *, budget_ms: Optional[int] = None) -> bool:
+        return emit_with_retry(self._emit_once, ev, budget_ms=budget_ms)
+
+
 class SpoolAuditSink:
     """把事件 JSON 落到 ``audit_spool/<event_id>.json``。仅诊断用途：``emit`` **永远返回 False**（不算已写）。"""
 
@@ -315,8 +375,10 @@ def build_audit_sink(settings: Optional[DBSettings] = None) -> AuditSink:
         if not is_test_env():
             raise PermanentDBError(
                 "QI_AUDIT_SINK=null 仅限测试环境（需 PYTEST_CURRENT_TEST）；"
-                "生产必须保留审计，可选 sqlite / sqlite+spool")
+                "生产必须保留审计，可选 sqlite / sqlite+spool / pg")
         return NullSink()
+    if st.audit_sink == AUDIT_SINK_PG:
+        return PgAuditSink(settings=st)
     primary = SqliteAuditSink(path=st.audit_db_path, settings=st)
     if st.audit_sink == AUDIT_SINK_COMPOSITE:
         return CompositeAuditSink(primary, SpoolAuditSink(audit_db_path=st.audit_db_path))
@@ -349,6 +411,6 @@ def emit_audit(action: str, *, actor: str = "", resource: str = "", outcome: str
 
 __all__ = [
     "SCHEMA_V", "RETRY_MAX_ATTEMPTS", "DEFAULT_BUDGET_MS",
-    "AuditEvent", "AuditSink", "SqliteAuditSink", "SpoolAuditSink", "CompositeAuditSink", "NullSink",
+    "AuditEvent", "AuditSink", "SqliteAuditSink", "PgAuditSink", "SpoolAuditSink", "CompositeAuditSink", "NullSink",
     "emit_with_retry", "build_audit_sink", "get_audit_sink", "reset_audit_sink", "emit_audit",
 ]

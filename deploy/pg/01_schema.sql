@@ -20,7 +20,7 @@
 -- ----------------------------------------------------------------------------
 -- 1. 角色
 --    qi_owner          NOLOGIN  所有对象的属主（应用永远不用它登录）
---    qi_audit_writer   NOLOGIN  只持有 audit.audit_log 的列级 INSERT 权限
+--    qi_audit_writer   NOLOGIN  只持有 audit.audit_log / audit.event_log 的列级 INSERT 权限
 --    qi_app            LOGIN    应用读写（qi_data + auth），经成员资格写审计
 --    qi_etl             LOGIN    离线刷新 / 全量替换，只碰 qi_data
 --    qi_dataagent_ro   LOGIN    LLM 生成 SQL 的只读执行角色，只碰 qi_data
@@ -316,6 +316,34 @@ CREATE TRIGGER audit_log_block_mutation
     BEFORE UPDATE OR DELETE OR TRUNCATE ON audit.audit_log
     FOR EACH STATEMENT EXECUTE FUNCTION audit.audit_log_block_mutation();
 
+-- ===== audit.event_log：通用 AuditEvent 审计（QI-DL-037，与 db/audit.py AuditEvent 列一一对应） =====
+-- 与上面 DataAgent 问答审计 audit.audit_log 分表：不改 audit.audit_log 既有列与权限自检口径。
+CREATE TABLE IF NOT EXISTS audit.event_log (
+    event_id    text PRIMARY KEY,
+    ts          timestamptz NOT NULL DEFAULT now(),
+    actor       text,
+    action      text NOT NULL,
+    resource    text,
+    outcome     text NOT NULL,
+    detail_json text NOT NULL DEFAULT '{}',
+    schema_v    integer NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_event_log_ts ON audit.event_log (ts);
+CREATE INDEX IF NOT EXISTS idx_event_log_action_ts ON audit.event_log (action, ts);
+
+CREATE OR REPLACE FUNCTION audit.event_log_block_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'audit.event_log is append-only: % is not allowed', TG_OP
+        USING ERRCODE = 'insufficient_privilege';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS event_log_block_mutation ON audit.event_log;
+CREATE TRIGGER event_log_block_mutation
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON audit.event_log
+    FOR EACH STATEMENT EXECUTE FUNCTION audit.event_log_block_mutation();
+
 RESET ROLE;
 
 -- ----------------------------------------------------------------------------
@@ -340,6 +368,11 @@ GRANT INSERT (ts, user_id, username, session_id, question, sql_text, status, row
               truncated, result_sha256, result_sample, latency_ms, error_msg, app_version)
     ON audit.audit_log TO qi_audit_writer;       -- 列级 INSERT：无表级 SELECT/UPDATE/DELETE 权限
 GRANT SELECT (id) ON audit.audit_log TO qi_audit_writer;   -- 仅允许 RETURNING id（回答页脚可展示审计编号）
+
+REVOKE ALL ON audit.event_log FROM PUBLIC;
+GRANT INSERT (event_id, ts, actor, action, resource, outcome, detail_json, schema_v)
+    ON audit.event_log TO qi_audit_writer;      -- 列级 INSERT：qi_app 经成员资格写入，不能读正文/改/删
+GRANT SELECT (event_id) ON audit.event_log TO qi_audit_writer;  -- 仅供主键存在性核对，正文列不可 SELECT
 
 GRANT USAGE ON SCHEMA qi_data TO qi_etl;
 GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA qi_data TO qi_etl;
