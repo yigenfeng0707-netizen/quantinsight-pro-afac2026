@@ -45,18 +45,28 @@ DOWNLOAD_TIMEOUT = 5.0
 NET_BUDGET = 10.0
 DOWNLOAD_BYTES = 1_000_000
 IP_URL = "https://api.ipify.org"
+# 出口 IP 回显候选（2027-01-01 首次重建：api.ipify.org 被拒、speed.cloudflare.com 403——魔搭出网疑似有域名级
+# 放行；国内回显服务按序尝试，第一个返回合法 IPv4 的作为主回显再采样 2 次）
+IP_ECHO_URLS = (
+    "https://myip.ipip.net",
+    "https://ip.3322.net",
+    "https://ifconfig.me/ip",
+    "https://api.ip.sb/ip",
+    IP_URL,
+)
+_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 DOWNLOAD_URL = "https://speed.cloudflare.com/__down?bytes={n}"
 TCP_TARGETS = {"tcp_8.8.8.8:53": ("8.8.8.8", 53), "tcp_1.1.1.1:80": ("1.1.1.1", 80)}
 
-PROBE_VERSION = 2
+PROBE_VERSION = 3
 # 与数据契约（G7 dtype / Parquet 往返）绑定的传递依赖：不在 requirements.txt 里，但版本漂移会改变
-# read_sql 的 dtype 与 Arrow 往返结果，必须一并回报
-CONTRACT_EXTRA_PACKAGES = ("pyarrow", "scipy", "tzdata")
+# read_sql 的 dtype 与 Arrow 往返结果，必须一并回报（pyarrow 已于 QI-DL-017 钉版为直接依赖，随 requirements 段回报）
+CONTRACT_EXTRA_PACKAGES = ("scipy", "tzdata")
 # requirements.txt 缺失时的兜底清单（须与 streamlit_app/requirements.txt 的直接依赖一致）
 FALLBACK_REQUIREMENTS = (
-    "streamlit", "pandas", "numpy", "plotly", "akshare", "matplotlib", "openpyxl", "snownlp",
-    "jieba", "requests", "bcrypt", "rdflib", "xgboost", "scikit-learn", "shap", "python-docx",
-    "reportlab",
+    "streamlit", "pandas", "numpy", "pyarrow", "plotly", "akshare", "matplotlib", "openpyxl",
+    "snownlp", "jieba", "requests", "bcrypt", "rdflib", "xgboost", "scikit-learn", "shap",
+    "python-docx", "reportlab",
 )
 _REQ_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
 
@@ -189,6 +199,17 @@ def probe_e1(base: Path) -> dict:
     except OSError as e:
         r["error"] = f"mkdir: {e}"
         return r
+    # 写新文件之前先盘点旧文件：若本容器能看到上一次（重部署前）写的探针 JSON / history 行，
+    # 就是"持久卷跨重部署保留"（E1 的后半句）的直接证据
+    try:
+        prior = sorted(p.name for p in pdir.glob("*.json") if not p.name.startswith("e2_"))
+        r["prior_probe_files"] = prior[-10:]
+        r["prior_probe_count"] = len(prior)
+        hist = pdir / "history.jsonl"
+        r["history_lines_before"] = (sum(1 for _ in hist.open("r", encoding="utf-8", errors="replace"))
+                                     if hist.exists() else 0)
+    except OSError as e:
+        r["prior_probe_files_error"] = repr(e)
     r["writable"] = True
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -395,6 +416,14 @@ def _net_task(kind: str, arg, timeout: float) -> dict:
             with urllib.request.urlopen(IP_URL, timeout=timeout) as resp:
                 ip = resp.read(64).decode("utf-8", "replace").strip()
             return {"ok": True, "ip": ip, "elapsed_s": round(time.monotonic() - t0, 3)}
+        if kind == "ip_echo":
+            url = arg
+            with urllib.request.urlopen(url, timeout=timeout) as resp:
+                ip = resp.read(128).decode("utf-8", "replace").strip()
+            if not _IPV4_RE.match(ip):
+                return {"ok": False, "ip": ip[:64], "error": "not an IPv4 literal",
+                        "elapsed_s": round(time.monotonic() - t0, 3)}
+            return {"ok": True, "ip": ip, "url": url, "elapsed_s": round(time.monotonic() - t0, 3)}
         if kind == "tcp":
             with socket.create_connection(arg, timeout=timeout):
                 pass
@@ -409,26 +438,17 @@ def _net_task(kind: str, arg, timeout: float) -> dict:
                     n += len(chunk)
             dt = time.monotonic() - t0
             return {"ok": True, "bytes": n, "elapsed_s": round(dt, 3),
-                    "mbps": round(n * 8 / dt / 1e6, 2) if dt > 0 else None}
+                    "mbps": round(n * 8 / dt / 1e6, 2) if dt else None}
         return {"ok": False, "error": f"unknown task {kind}"}
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}",
                 "elapsed_s": round(time.monotonic() - t0, 3)}
 
 
-def probe_e9(timeout: float = NET_TIMEOUT, budget: float = NET_BUDGET,
-             download_bytes: int = DOWNLOAD_BYTES, no_net: Optional[bool] = None) -> dict:
-    if no_net is None:
-        no_net = os.environ.get("QI_PROBE_NO_NET", "0").strip() == "1"
-    if no_net:
-        return {"skipped": True, "reason": "QI_PROBE_NO_NET=1"}
-
-    tasks = {"egress_ip_1": ("ip", None), "egress_ip_2": ("ip", None), "egress_ip_3": ("ip", None)}
-    tasks.update({name: ("tcp", addr) for name, addr in TCP_TARGETS.items()})
-    tasks["download_1MB"] = ("download", download_bytes)
-
+def _run_tasks(tasks: dict, timeout: float, budget: float, workers: int = 8) -> dict:
+    """并发执行 {name: (kind, arg)}，总预算 ``budget`` 秒；超预算的任务记为 timeout。"""
     out: dict = {}
-    with cf.ThreadPoolExecutor(max_workers=len(tasks)) as ex:
+    with cf.ThreadPoolExecutor(max_workers=min(workers, max(1, len(tasks)))) as ex:
         futs = {ex.submit(_net_task, kind, arg, timeout): name for name, (kind, arg) in tasks.items()}
         try:
             for f in cf.as_completed(futs, timeout=budget):
@@ -439,10 +459,124 @@ def probe_e9(timeout: float = NET_TIMEOUT, budget: float = NET_BUDGET,
             if name not in out:
                 out[name] = {"ok": False, "error": f"timeout: budget {budget}s exceeded"}
                 f.cancel()
+    return out
 
-    ips = sorted({v["ip"] for v in out.values() if v.get("ip")})
+
+def probe_e9(timeout: float = NET_TIMEOUT, budget: float = NET_BUDGET,
+             download_bytes: int = DOWNLOAD_BYTES, no_net: Optional[bool] = None,
+             echo_urls=IP_ECHO_URLS) -> dict:
+    if no_net is None:
+        no_net = os.environ.get("QI_PROBE_NO_NET", "0").strip() == "1"
+    if no_net:
+        return {"skipped": True, "reason": "QI_PROBE_NO_NET=1"}
+
+    # 1) 所有回显候选 + 非 443 TCP + 下载，一起并发
+    tasks = {f"ip_echo_{u}": ("ip_echo", u) for u in echo_urls}
+    tasks.update({name: ("tcp", addr) for name, addr in TCP_TARGETS.items()})
+    tasks["download_1MB"] = ("download", download_bytes)
+    out = _run_tasks(tasks, timeout, budget)
+
+    # 2) 第一个可用的回显 → 再采样 2 次看出口 IP 是否固定（剩余预算内）
+    primary = next((v["url"] for u in echo_urls if (v := out.get(f"ip_echo_{u}")) and v.get("ok")), None)
+    out["egress_ip_primary_url"] = primary
+    samples = [out[f"ip_echo_{primary}"]["ip"]] if primary else []
+    if primary:
+        more = _run_tasks({f"egress_ip_{i}": ("ip_echo", primary) for i in (2, 3)}, timeout, budget)
+        out.update(more)
+        samples += [v["ip"] for v in more.values() if v.get("ok") and v.get("ip")]
+        out["egress_ip_1"] = out[f"ip_echo_{primary}"]
+
+    ips = sorted(set(samples))
     return {"skipped": False, "budget_s": budget, "items": out, "egress_ips": ips,
-            "egress_ip_consistent": (len(ips) <= 1) if ips else None}
+            "egress_ip_samples": samples,
+            "egress_ip_consistent": (len(ips) == 1) if ips else None}
+
+
+# ============================================================================
+# E4 / E5 快照耗时（不开 QI_PERSIST 也能测：用与 features/persistence.py 相同的 backup() + integrity_check）
+# ============================================================================
+
+E4_MAX_BYTES = 200 * 1024 * 1024      # 单库上限 200MB，超过跳过（探针不拖慢启动）
+E5_BUDGET_S = 2.0                     # Spec §6.5 E5：冷启动还原 < 2s
+E45_BUDGET_S = 15.0                   # E4/E5 整体预算：entrypoint 对探针 timeout 30s，E2/E3/E9 并发另计
+
+
+def _integrity_ok(path: Path) -> Optional[str]:
+    try:
+        c = sqlite3.connect(str(path))
+        try:
+            return c.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            c.close()
+    except Exception as e:
+        return f"error: {e!r}"
+
+
+def probe_e4_e5(base: Path, data_dir: Optional[Path] = None, out: Optional[dict] = None) -> dict:
+    """E4：本地库 → 持久卷 ``backup()`` 耗时 + 快照 integrity_check；E5：快照拷回本地 + integrity_check 耗时。
+
+    只读打开源库（``mode=ro``），产物写进 ``<base>/qi/probe/e4_e5/``，测完即删，绝不碰 ``qi/snap/``。
+    结果**边测边写进** ``out``（缺省新建）：本函数在守护线程里跑且有预算（见 main），被丢弃时已完成
+    的步骤仍留在结果里。源库须是解压后的真实 qi_data.db——因此 entrypoint 把探针放在 prepare_db 之后。
+    """
+    if out is None:
+        out = {}
+    if data_dir is None:
+        data_dir = Path(__file__).resolve().parent.parent / "data"
+    d = _probe_dir(base) / "e4_e5"
+    out["dir"] = str(d)
+    out["results"] = {}
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        out["skipped"] = f"mkdir: {e}"
+        return out
+    import tempfile
+    for name in ("users.db", "qi_data.db"):
+        src = data_dir / name
+        item: dict = {"source": str(src)}
+        out["results"][name] = item  # 先登记：item 原地累加，超时也能看到走到哪一步
+        if not src.exists():
+            item["skipped"] = "source missing"
+            continue
+        size = src.stat().st_size
+        item["bytes"] = size
+        if size > E4_MAX_BYTES:
+            item["skipped"] = f"{size} bytes > cap {E4_MAX_BYTES}"
+            continue
+        snap = d / f"e4_{name}"
+        try:
+            # E4：backup() 到持久卷（源只读）
+            s = sqlite3.connect(f"{src.resolve().as_uri()}?mode=ro", uri=True)
+            t0 = time.perf_counter()
+            try:
+                dst = sqlite3.connect(str(snap))
+                try:
+                    s.backup(dst)
+                finally:
+                    dst.close()
+            finally:
+                s.close()
+            item["backup_s"] = round(time.perf_counter() - t0, 3)
+            item["snapshot_integrity"] = _integrity_ok(snap)
+            # E5：快照拷回本地盘 + integrity_check（features/persistence.py 的还原判定）
+            with tempfile.TemporaryDirectory(prefix="qi_probe_e5_") as td:
+                local = Path(td) / name
+                t1 = time.perf_counter()
+                shutil.copyfile(snap, local)
+                ok = _integrity_ok(local)
+                item["restore_s"] = round(time.perf_counter() - t1, 3)
+                item["restore_integrity"] = ok
+                item["e5_within_budget"] = (item["restore_s"] < E5_BUDGET_S) and ok == "ok"
+        except Exception as e:
+            item["error"] = repr(e)
+        finally:
+            try:
+                snap.unlink(missing_ok=True)
+            except OSError:
+                pass
+    shutil.rmtree(d, ignore_errors=True)
+    return out
 
 
 # ============================================================================
@@ -474,14 +608,25 @@ def main(argv=None) -> int:
         result["E1"] = probe_e1(base)
         writable = bool(result["E1"].get("writable"))
         if writable:
-            with cf.ThreadPoolExecutor(max_workers=2) as ex:
+            # E4/E5 放守护线程、单独计预算：持久卷慢时（E3 已见 ossfs 对 SQLite 不友好）不能拖垮整个探针——
+            # entrypoint 对探针整体 timeout 30s，一旦撞上连 E1–E3/E9 都一起丢掉
+            e45: dict = {}
+            t45 = threading.Thread(target=lambda: e45.update(probe_e4_e5(base)), daemon=True)
+            t45_start = time.monotonic()
+            t45.start()
+            with cf.ThreadPoolExecutor(max_workers=3) as ex:
                 f_e2, f_e3, f_e9 = ex.submit(probe_e2, base), ex.submit(probe_e3, base), ex.submit(probe_e9)
                 result["E2"] = f_e2.result()
                 result["E3"] = f_e3.result()
                 result["E9"] = f_e9.result()
+            t45.join(max(0.0, E45_BUDGET_S - (time.monotonic() - t45_start)))
+            if t45.is_alive():
+                e45["timeout_s"] = E45_BUDGET_S
+            result["E4_E5"] = e45
         else:
             result["E2"] = {"skipped": "base not writable"}
             result["E3"] = {"skipped": "base not writable"}
+            result["E4_E5"] = {"skipped": "base not writable"}
             result["E9"] = probe_e9()
 
         result["finished_at"] = _now_iso()

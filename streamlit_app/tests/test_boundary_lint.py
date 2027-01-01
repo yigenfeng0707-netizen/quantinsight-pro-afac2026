@@ -42,7 +42,9 @@ BASELINE = {
     "features/persistence.py": {"sqlite3": 8},
     "features/sqlite_data_layer.py": {"sqlite3": 7, "_get_conn": 1, "read_sql": 12, "to_sql": 4},
     "ml/features.py": {"read_sql": 1},
-    "scripts/probe_env.py": {"sqlite3": 10},
+    # 10 → 13（QI-DL-010 探针 v3 的 E4/E5）：测的正是 persistence.py 的裸 backup()（源只读 + 目标两个连接）
+    # 与 integrity_check（一个连接）在持久卷上的耗时；探针须零应用 import、不加 PRAGMA，故不能改走 db/
+    "scripts/probe_env.py": {"sqlite3": 13},
     "semantic/build_entities.py": {"sqlite3": 2},
 }
 

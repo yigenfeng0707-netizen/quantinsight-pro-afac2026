@@ -30,11 +30,11 @@ EXPOSE 7860
 
 # 健康探测（QI-DL-041 前半，随 Phase 0 先行）：探 Streamlit 自带的 /_stcore/health（由 Tornado 服务器直接
 # 应答 "ok"，不经过 app 脚本，不受会话 rerun / 慢查询影响）。首页 "/" 要跑完整脚本渲染，慢且会触发一次
-# 无会话执行。start-period 90s 覆盖 entrypoint 的 探针(~15s) + qi_data_db.gz 解压 + 首次 import。
+# 无会话执行。start-period 90s 覆盖 entrypoint 的 qi_data_db.gz 解压(~8s) + 探针(timeout 30s) + 首次 import。
 HEALTHCHECK --interval=30s --timeout=10s --start-period=90s --retries=3 \
     CMD curl -sf http://localhost:7860/_stcore/health || exit 1
 
-# 启动顺序（QI-DL-011 A12）：环境探针 → 数据库准备（解压 qi_data_db.gz / 快照还原）→ exec streamlit
+# 启动顺序（QI-DL-011 A12）：数据库准备（解压 qi_data_db.gz / 快照还原）→ 环境探针（E4/E5 须见解压后的库）→ exec streamlit
 # 显式用 bash 调用，不依赖文件可执行位（git 检出模式可能是 644）。
 # 保持 exec 形式：不要改成 sh -c 后台子 shell（部分平台构建器会失败）。
 CMD ["bash", "/app/entrypoint.sh"]

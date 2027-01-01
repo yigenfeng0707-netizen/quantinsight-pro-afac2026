@@ -8,7 +8,8 @@
    随机游走假数据兜底已删除；_qi_db 已全部改为访问器
 4. features.fin_bootstrap: 进程级只启动一次（含并发调用）
 5. scripts/prepare_db: 无 .gz 退出 1 且不造假数据；有 .gz 解压成功退出 0；--check 不改文件
-6. scripts/probe_env: QI_PROBE_DIR 覆盖下可跑通并写 history.jsonl；无网络模式跳过 E9
+6. scripts/probe_env: QI_PROBE_DIR 覆盖下可跑通并写 history.jsonl；无网络模式跳过 E9；
+   E4/E5（探针 v3）小库 backup/restore 往返、结果写进调用方 dict、损坏源不抛出、main() 预算超时
 """
 
 import ast
@@ -383,3 +384,73 @@ def test_probe_env_skips_without_mnt(probe_env, tmp_path, monkeypatch, capsys):
 def test_probe_e9_no_net_short_circuits(probe_env, monkeypatch):
     monkeypatch.setenv("QI_PROBE_NO_NET", "1")
     assert probe_env.probe_e9()["skipped"] is True
+
+
+def _tiny_db(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(path))
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v REAL)")
+    c.executemany("INSERT INTO t(v) VALUES (?)", [(i / 7,) for i in range(50)])
+    c.commit()
+    c.close()
+
+
+def test_probe_e4_e5_backs_up_and_restores_tiny_db(probe_env, tmp_path):
+    """E4/E5 用与 persistence.py 相同的 backup() + integrity_check：小库走通全程、源库字节不变、产物清理。"""
+    data = tmp_path / "data"
+    _tiny_db(data / "qi_data.db")
+    before = (data / "qi_data.db").read_bytes()
+    r = probe_env.probe_e4_e5(tmp_path, data_dir=data)
+    q = r["results"]["qi_data.db"]
+    assert q["bytes"] == len(before)
+    assert isinstance(q["backup_s"], float) and q["snapshot_integrity"] == "ok"
+    assert isinstance(q["restore_s"], float) and q["restore_integrity"] == "ok"
+    assert q["e5_within_budget"] is True
+    # users.db 不在 data_dir：登记为 source missing，不影响其它库
+    assert r["results"]["users.db"]["skipped"] == "source missing"
+    assert (data / "qi_data.db").read_bytes() == before
+    assert not (tmp_path / "qi" / "probe" / "e4_e5").exists()
+
+
+def test_probe_e4_e5_writes_into_caller_dict(probe_env, tmp_path):
+    """结果边测边写进调用方传入的 out：main() 的守护线程超时被丢弃时，已完成的步骤仍可见。"""
+    data = tmp_path / "data"
+    _tiny_db(data / "qi_data.db")
+    out: dict = {}
+    r = probe_env.probe_e4_e5(tmp_path, data_dir=data, out=out)
+    assert r is out and "qi_data.db" in out["results"]
+
+
+def test_probe_e4_e5_corrupt_source_is_reported_not_raised(probe_env, tmp_path):
+    """源文件不是 SQLite：item 先登记再累加——问题留在结果里而不是抛出，也不影响另一个库。"""
+    data = tmp_path / "data"
+    _tiny_db(data / "users.db")
+    payload = b"not a sqlite file at all" * 64
+    (data / "qi_data.db").write_bytes(payload)
+    r = probe_env.probe_e4_e5(tmp_path, data_dir=data)
+    bad = r["results"]["qi_data.db"]
+    assert bad["source"].endswith("qi_data.db") and bad["bytes"] == len(payload)
+    assert ("error" in bad) or (bad.get("snapshot_integrity", "ok") != "ok")
+    assert r["results"]["users.db"]["snapshot_integrity"] == "ok"
+
+
+def test_probe_main_bounds_e4_e5_with_budget(probe_env, tmp_path, monkeypatch, capsys):
+    """E4/E5 慢于预算：main() 记 timeout_s 后照常输出其余结果（entrypoint 对探针整体 timeout 30s）。"""
+    monkeypatch.setenv("QI_PROBE_DIR", str(tmp_path))
+    monkeypatch.setenv("QI_PROBE_NO_NET", "1")
+    monkeypatch.setattr(probe_env, "E45_BUDGET_S", 0.2)
+
+    def _slow(base):
+        # E3 自身要跑约 3s（WAL 写入采样），E4/E5 与之并发；睡 10s 保证 join 时仍存活
+        time.sleep(10.0)
+        return {"late": True}
+
+    monkeypatch.setattr(probe_env, "probe_e4_e5", _slow)
+    assert probe_env.main([]) == 0
+    line = [ln for ln in capsys.readouterr().out.splitlines()
+            if ln.startswith("[probe_env] ") and '"probe_version"' in ln][-1]
+    result = json.loads(line[len("[probe_env] "):])
+    # 预算 0.2s < 线程 3s：只留 timeout_s 标记，不等线程结束（E1–E3/E9 照常完整）
+    assert result["E4_E5"] == {"timeout_s": 0.2}
+    assert result["E1"]["writable"] is True and result["E9"]["skipped"] is True
+    assert set(result["E2"]) >= {"os_replace", "flock", "fsync", "mtime"}
