@@ -63,15 +63,21 @@ def _call_llm(messages: list, llm_config: dict, temperature: float = 0.7) -> str
     }
     if llm_config.get('workspace_id'):
         headers['X-DashScope-WorkSpace'] = llm_config['workspace_id']
+    # V3.12: qwen3.x-plus 是推理模型, 默认生成5000+字思考内容导致60s超时
+    # 禁用思考模式后, 单次调用从36s降至8s, Multi-Agent 7次串行调用可在60s内完成
+    model_name = llm_config.get('model', '').lower()
+    # 推理模型（DeepSeek v4/r1、GLM-5.x、sensenova-6.x 等）的 completion 额度同时被
+    # reasoning_content 与正文消耗：1500 会在长报告/JSON 输出时半句截断
+    # （QI-DL-040 601 题 PG 复跑实测：4 道题答案被截断，NA 0.9923→修复后目标 1.0）
+    reasoning_model = any(
+        k in model_name for k in ('v4', 'r1', 'glm', 'sensenova', 'reasoning')
+    )
     payload = {
         "model": llm_config["model"],
         "messages": messages,
         "temperature": temperature,
-        "max_tokens": 3000 if ('v4' in llm_config.get('model', '') or 'r1' in llm_config.get('model', '')) else 1500,
+        "max_tokens": 3000 if reasoning_model else 1500,
     }
-    # V3.12: qwen3.x-plus 是推理模型, 默认生成5000+字思考内容导致60s超时
-    # 禁用思考模式后, 单次调用从36s降至8s, Multi-Agent 7次串行调用可在60s内完成
-    model_name = llm_config.get('model', '').lower()
     if 'qwen3' in model_name or 'qwen-3' in model_name:
         payload['enable_thinking'] = False
 
