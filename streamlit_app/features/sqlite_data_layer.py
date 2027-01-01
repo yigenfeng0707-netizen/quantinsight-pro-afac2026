@@ -42,8 +42,12 @@ _LOCAL_DATA_DIR_CANDIDATES = [
     Path("./data"),
 ]
 
-def _resolve_db_path() -> Path:
-    """根据运行环境决定数据库路径"""
+def resolve_db_path() -> Path:
+    """根据运行环境决定数据库路径（统一入口：app.py / persistence / prepare_db 共用）
+
+    QI-DL-011：此前 app.py 自行拼接 data/qi_data.db，与本函数重复；现统一由此解析。
+    注意：只解析路径并确保目录存在，**不会**创建数据库文件本身。
+    """
     if _ECS_DATA_DIR.parent.exists():
         db_dir = _ECS_DATA_DIR
     else:
@@ -52,6 +56,10 @@ def _resolve_db_path() -> Path:
                       _LOCAL_DATA_DIR_CANDIDATES[0])
     db_dir.mkdir(parents=True, exist_ok=True)
     return db_dir / "qi_data.db"
+
+
+# 历史私有名，保留为别名以免破坏既有引用
+_resolve_db_path = resolve_db_path
 
 
 # ============================================================================
@@ -264,7 +272,7 @@ class QIDataDB:
         if db_path:
             self._db_path = Path(db_path)
         else:
-            self._db_path = _resolve_db_path()
+            self._db_path = resolve_db_path()
 
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
@@ -1513,3 +1521,21 @@ class QIDataDB:
             conn.rollback()
             logger.error("upsert_macro_indices 失败: %s", e)
             raise
+
+
+# ============================================================================
+# 懒实例化访问器（QI-DL-011 / A12）
+# ============================================================================
+
+def get_qi_db() -> QIDataDB:
+    """进程级访问器：首次调用时才建连建表（懒实例化）。
+
+    背景（A12 启动顺序缺陷）：此前 app.py 在模块导入期执行 ``QIDataDB()``，
+    ``__init__`` 会立即 ``_get_conn()`` + 建表，发生在 ``qi_data_db.gz`` 被解压覆盖
+    ``data/qi_data.db`` **之前**——空库先被创建、再被原地覆盖，主线程持有陈旧连接。
+    改为懒实例化后，首个真正的读写请求才建连，此时库已由 entrypoint / ensure_qi_data_db
+    准备就绪。
+
+    ``QIDataDB`` 自身是线程安全单例，这里不做额外缓存；请勿在模块导入期调用。
+    """
+    return QIDataDB()

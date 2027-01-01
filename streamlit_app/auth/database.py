@@ -25,7 +25,22 @@ except ImportError:
     bcrypt = None
 
 DB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data')
-DB_PATH = os.path.join(DB_DIR, 'users.db')
+
+
+def resolve_users_db_path() -> str:
+    """users.db 路径解析（QI-DL-011）
+
+    优先级：环境变量 ``QI_USERS_DB`` > 应用本地 ``data/users.db``。
+    每次调用重新解析，便于 entrypoint / 快照持久化与应用读到同一路径。
+    """
+    env = os.environ.get('QI_USERS_DB', '').strip()
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    return os.path.join(DB_DIR, 'users.db')
+
+
+# 兼容别名：历史模块常量，导入期求值，供旧调用方直接读取；新代码请调用 resolve_users_db_path()
+DB_PATH = resolve_users_db_path()
 
 
 def _hash_password(password: str) -> str:
@@ -50,7 +65,7 @@ class UserDB:
     """SQLite user database"""
 
     def __init__(self, db_path: str = None):
-        self.db_path = db_path or DB_PATH
+        self.db_path = db_path or resolve_users_db_path()
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._init_db()
 
