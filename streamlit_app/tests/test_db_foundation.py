@@ -338,6 +338,42 @@ def test_prepare_db_check_does_not_modify(prepare_db):
     assert not (data / "qi_data.db").exists()
 
 
+def test_prepare_db_final_snapshot_reason_passthrough(tmp_path, prepare_db, monkeypatch, capsys):
+    """--final-snapshot --reason sigterm：reason 透传进 manifest；不带 --reason 默认仍 manual。"""
+    users = prepare_db._data / "users.db"
+    conn = sqlite3.connect(str(users))
+    conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.execute("INSERT INTO users (name) VALUES ('u1')")
+    conn.commit()
+    conn.close()
+    snap_dir = tmp_path / "snap"
+    monkeypatch.setenv("QI_SNAP_DIR", str(snap_dir))
+    monkeypatch.setattr(P, "default_targets", lambda: {"users": users})
+
+    assert prepare_db.main(["--final-snapshot", "--reason", "sigterm"]) == 0
+    out = capsys.readouterr().out
+    assert "reason=sigterm" in out
+    m = P.read_manifest(snap_dir / "users.manifest.json")
+    assert m is not None and m["reason"] == "sigterm" and m["tables"]["users"] == 1
+
+    assert prepare_db.main(["--final-snapshot"]) == 0
+    assert P.read_manifest(snap_dir / "users.manifest.json")["reason"] == "manual"
+
+
+def test_entrypoint_supervises_sigterm_final_snapshot():
+    """E7 严格项：entrypoint 作为 PID 1 监督 SIGTERM → 先末次快照（reason=sigterm）再转发；
+    不再用 exec 让 streamlit 取代本进程（那样脚本线程注册不了 SIGTERM handler）。"""
+    ep = APP_DIR.parent / "deploy" / "modelscope" / "entrypoint.sh"
+    src = ep.read_text(encoding="utf-8")
+    assert "exec streamlit run" not in src
+    assert "streamlit run app.py --server.port=7860" in src
+    assert "trap '_on_stop_signal SIGTERM' TERM" in src
+    assert "trap '_on_stop_signal SIGINT' INT" in src
+    assert '--final-snapshot --reason "$_sig"' in src
+    assert 'wait "$APP_PID"' in src
+    assert "\r" not in src  # 必须 LF（镜像内 sed 兜底之外，源文件本身不应含 CR）
+
+
 # ----------------------------------------------------------------------------
 # scripts/probe_env
 # ----------------------------------------------------------------------------
