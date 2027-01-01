@@ -61,10 +61,12 @@ REVOKE ALL ON DATABASE :"db" FROM PUBLIC;
 GRANT CONNECT, TEMPORARY ON DATABASE :"db" TO qi_app, qi_etl;   -- 应用/ETL 需要 TEMP（to_sql 暂存表）
 GRANT CONNECT ON DATABASE :"db" TO qi_dataagent_ro;             -- DataAgent 不给 TEMPORARY
 
-CREATE SCHEMA IF NOT EXISTS qi_data AUTHORIZATION qi_owner;
-CREATE SCHEMA IF NOT EXISTS auth    AUTHORIZATION qi_owner;
-CREATE SCHEMA IF NOT EXISTS audit   AUTHORIZATION qi_owner;
+CREATE SCHEMA IF NOT EXISTS qi_data   AUTHORIZATION qi_owner;
+CREATE SCHEMA IF NOT EXISTS auth      AUTHORIZATION qi_owner;
+CREATE SCHEMA IF NOT EXISTS audit     AUTHORIZATION qi_owner;
+CREATE SCHEMA IF NOT EXISTS app_state AUTHORIZATION qi_owner;  -- 运行期文档状态（QI-DL-035 运行期 JSON 入 PG）
 REVOKE ALL ON SCHEMA public FROM PUBLIC;                        -- public 留空，不放任何业务对象
+REVOKE ALL ON SCHEMA app_state FROM PUBLIC;
 
 -- ----------------------------------------------------------------------------
 -- 3. 表（以 qi_owner 身份创建 → 应用角色即使拿到表级全权限也改不了触发器/约束）
@@ -344,6 +346,16 @@ CREATE TRIGGER event_log_block_mutation
     BEFORE UPDATE OR DELETE OR TRUNCATE ON audit.event_log
     FOR EACH STATEMENT EXECUTE FUNCTION audit.event_log_block_mutation();
 
+-- ===== app_state.documents：运行期 JSON 文档的 PG 落点（QI-DL-035 orders/tasks/alerts 等） =====
+CREATE TABLE IF NOT EXISTS app_state.documents (
+    namespace  text NOT NULL,
+    doc_id     text NOT NULL,
+    payload    jsonb NOT NULL,
+    version    bigint NOT NULL DEFAULT 1,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (namespace, doc_id)
+);
+
 RESET ROLE;
 
 -- ----------------------------------------------------------------------------
@@ -373,6 +385,10 @@ REVOKE ALL ON audit.event_log FROM PUBLIC;
 GRANT INSERT (event_id, ts, actor, action, resource, outcome, detail_json, schema_v)
     ON audit.event_log TO qi_audit_writer;      -- 列级 INSERT：qi_app 经成员资格写入，不能读正文/改/删
 GRANT SELECT (event_id) ON audit.event_log TO qi_audit_writer;  -- 仅供主键存在性核对，正文列不可 SELECT
+
+GRANT USAGE ON SCHEMA app_state TO qi_app;
+REVOKE ALL ON app_state.documents FROM PUBLIC;
+GRANT SELECT, INSERT, UPDATE, DELETE ON app_state.documents TO qi_app;  -- 业务状态 CRUD；qi_dataagent_ro 无 USAGE
 
 GRANT USAGE ON SCHEMA qi_data TO qi_etl;
 GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA qi_data TO qi_etl;

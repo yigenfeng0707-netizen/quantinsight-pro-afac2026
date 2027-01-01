@@ -22,6 +22,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
+from db.runtime_state import build_document_store
+
 logger = logging.getLogger(__name__)
 TASKS_DIR = Path(__file__).parent.parent.parent / "_tasks_data"
 
@@ -87,21 +89,18 @@ class ResearchTaskScheduler:
 
     def __init__(self):
         TASKS_DIR.mkdir(parents=True, exist_ok=True)
+        self._store = build_document_store("task_scheduler", "tasks", lambda: TASKS_DIR / "tasks.json")
         self._tasks: list[ScheduledTask] = []
         self._load_tasks()
 
     def _load_tasks(self):
-        path = TASKS_DIR / "tasks.json"
-        if path.exists():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                self._tasks = [ScheduledTask(**t) for t in data]
-            except Exception:
-                pass
+        try:
+            self._tasks = [ScheduledTask(**t) for t in self._store.load()]
+        except Exception:
+            self._tasks = []
 
     def _save_tasks(self):
-        path = TASKS_DIR / "tasks.json"
-        path.write_text(json.dumps([asdict(t) for t in self._tasks], ensure_ascii=False, indent=2), encoding="utf-8")
+        self._store.save([asdict(t) for t in self._tasks])
 
     def create_task_from_template(self, template_key: str) -> ScheduledTask:
         tpl = TASK_TEMPLATES.get(template_key)

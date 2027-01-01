@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Optional
 import pandas as pd
 
+from db.runtime_state import build_document_store
+
 logger = logging.getLogger(__name__)
 TRADES_DIR = Path(__file__).parent.parent.parent / "_trades_data"
 
@@ -48,20 +50,18 @@ class TradeSimulator:
 
     def __init__(self):
         TRADES_DIR.mkdir(parents=True, exist_ok=True)
+        self._store = build_document_store("trade_simulator", "orders", lambda: TRADES_DIR / "orders.json")
         self._orders: list[Order] = []
         self._load_orders()
 
     def _load_orders(self):
-        path = TRADES_DIR / "orders.json"
-        if path.exists():
-            try:
-                self._orders = [Order(**o) for o in json.loads(path.read_text(encoding="utf-8"))]
-            except Exception:
-                self._orders = []
+        try:
+            self._orders = [Order(**o) for o in self._store.load()]
+        except Exception:
+            self._orders = []
 
     def _save_orders(self):
-        path = TRADES_DIR / "orders.json"
-        path.write_text(json.dumps([asdict(o) for o in self._orders], ensure_ascii=False, indent=2), encoding="utf-8")
+        self._store.save([asdict(o) for o in self._orders])
 
     def parse_nl_order(self, text: str) -> dict:
         """
