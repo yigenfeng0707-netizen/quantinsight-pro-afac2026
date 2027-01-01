@@ -36,8 +36,8 @@ SKIP_PREFIXES = ("db/", "tests/")
 
 # 2027-01-01 基线（c6dfbb0 之后，Phase 0 第三波起点）；同日 QI-DL-032 收紧：sqlite_data_layer.py 的
 # read_sql 12→0 / to_sql 4→0（全部抽到 db.repo.*），sqlite3 7→6
+# 2027-01-01 QI-DL-040：ai/data_grounder.py 唯一 1 处 read_sql 随裸 SQL 迁入 db.repo.grounding（清零，移出清单）
 BASELINE = {
-    "ai/data_grounder.py": {"read_sql": 1},
     "auth/database.py": {"sqlite3": 5},
     "features/parquet_cache.py": {"sqlite3": 10, "read_sql": 3},
     "features/persistence.py": {"sqlite3": 8},

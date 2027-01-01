@@ -535,7 +535,8 @@ def test_migrated_call_sites_use_read_only_connections():
         ("features/dashboard_v2.py", "with db.connection(read_only=True) as conn:"),
         ("features/semantic_browser.py", "with db.connection(read_only=True) as conn:"),
         ("_backfill_zz500_em.py", "with db.connection(read_only=True) as conn:"),
-        ("ai/data_grounder.py", "with self.qi_db.connection(read_only=True) as conn:"),
+        # QI-DL-040：裸 SQL 已迁入 db.repo.grounding，经 QIDataDB.grounding() 门面取数（SQLite/PG 双后端）
+        ("ai/data_grounder.py", "self.qi_db.grounding()"),
         ("features/parquet_cache.py", "open_conn(read_only=True, stmt_budget_ms=stmt_budget_ms)"),
         ("ml/features.py", "with db.connection(read_only=True) as conn:"),
     ]:

@@ -33,9 +33,11 @@ from typing import Optional
 
 import pandas as pd
 
-from db.config import BACKEND_SQLITE, DBSettings
+from db.config import BACKEND_POSTGRES, BACKEND_SQLITE, BACKENDS, DBSettings
 from db.engine import Engine
+from db.errors import PermanentDBError
 from db.repo.fundamentals import FundamentalsRepository
+from db.repo.grounding import GroundingRepository
 from db.repo.market_data import MarketDataRepository
 from db.repo.meta import UPSERT_META_SQL, MetaRepository, meta_params
 from db.repo.predictions import PREDLOG_UNIQUE_INDEX, PredictionsRepository
@@ -319,35 +321,61 @@ class QIDataDB:
                 cls._instance._initialized = False
             return cls._instance
 
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(self, db_path: Optional[str] = None, *, backend: Optional[str] = None,
+                 pg_dsn: Optional[str] = None, pg_ro_dsn: Optional[str] = None):
         if self._initialized:
             return
-        self._initialized = True
 
-        if db_path:
-            self._db_path = Path(db_path)
-        else:
-            self._db_path = resolve_db_path()
-
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._local = threading.local()
         # QI-DL-015：connection()/transaction() 的配置载体。busy_timeout 沿用本层历史的 30s
         # （QI_DB_BUSY_TIMEOUT_MS 可覆盖），保证写路径在锁等待上的既有行为不变。
-        # 本层就是 sqlite：backend 强制 sqlite；配置异常只记日志并退回默认，不阻断数据层初始化。
+        # 配置异常只记日志并退回默认，不阻断 sqlite 数据层初始化。
         try:
-            settings = DBSettings.from_env(busy_timeout_default=30_000)
+            env_settings = DBSettings.from_env(busy_timeout_default=30_000)
         except Exception as e:
-            logger.error("读取 DBSettings 失败，connection() 退回默认配置: %s", e)
-            settings = DBSettings(busy_timeout_ms=30_000)
-        self._settings = replace(settings, backend=BACKEND_SQLITE, sqlite_path=self._db_path)
-        # QI-DL-032：仓库层绑定到**本实例**的路径（显式 db_path / 测试 tmp 路径都能正确跟随），不读 env；
+            logger.error("读取 DBSettings 失败，退回默认配置: %s", e)
+            env_settings = DBSettings(busy_timeout_ms=30_000)
+        resolved_backend = (backend or env_settings.backend or BACKEND_SQLITE).lower()
+        if resolved_backend not in BACKENDS:
+            raise PermanentDBError(
+                f"未知 backend={resolved_backend!r}（支持: {', '.join(BACKENDS)}）")
+
+        self._local = threading.local()
+        if resolved_backend == BACKEND_POSTGRES:
+            # QI-DL-040：PG 后端只做门面 + 仓库层（schema 由 deploy/pg/01_schema.sql 管理，
+            # 不建表、不跑 sqlite 迁移；裸 connection()/transaction() 是 sqlite3 语义，PG 下拒绝）。
+            self._db_path = Path(db_path) if db_path else None
+            settings = replace(
+                env_settings,
+                backend=BACKEND_POSTGRES,
+                pg_dsn=pg_dsn or env_settings.pg_dsn,
+                pg_ro_dsn=pg_ro_dsn or env_settings.pg_ro_dsn,
+            )
+            if not settings.pg_dsn:
+                raise PermanentDBError("backend=postgres 需要 QI_PG_DSN 或 pg_dsn 参数")
+            self._settings = settings
+        else:
+            if db_path:
+                self._db_path = Path(db_path)
+            else:
+                self._db_path = resolve_db_path()
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            # 本层历史路径就是 sqlite：backend 强制 sqlite；配置异常只记日志并退回默认。
+            self._settings = replace(env_settings, backend=BACKEND_SQLITE,
+                                     sqlite_path=self._db_path)
+
+        # QI-DL-032：仓库层绑定到**本实例**的配置（显式 db_path / 测试 tmp 路径都能正确跟随），不读 env；
         # 所有仓库共享同一个 Engine 描述 → 共享其懒建的 ro / rw SQLAlchemy engine
         self._engine = Engine(settings=self._settings)
         self._meta = MetaRepository(engine=self._engine)
         self._predictions = PredictionsRepository(engine=self._engine)
         self._fundamentals = FundamentalsRepository(engine=self._engine)
         self._market = MarketDataRepository(engine=self._engine)
-        self._init_db()
+        self._grounding = GroundingRepository(engine=self._engine)
+        if self._settings.backend == BACKEND_SQLITE:
+            self._init_db()
+        else:
+            logger.info("QIDataDB 初始化完成（backend=postgres；schema 由 deploy/pg 管理，不建表）")
+        self._initialized = True
 
     # ------------------------------------------------------------------
     # 连接管理
@@ -368,6 +396,10 @@ class QIDataDB:
             with db.transaction() as conn:                   # 单个写事务（BEGIN IMMEDIATE）
                 conn.execute(...)
         """
+        if self._settings.backend != BACKEND_SQLITE:
+            raise PermanentDBError(
+                "backend=postgres 不支持 sqlite3 风格的 connection()/transaction()；"
+                "请走仓库层门面（如 grounding() / get_financials()）")
         return _session_connection(path=self._db_path, settings=self._settings, write=write,
                                    read_only=read_only, timeout_ms=timeout_ms,
                                    stmt_budget_ms=stmt_budget_ms)
@@ -449,7 +481,10 @@ class QIDataDB:
             logger.error("[A3] predictions_log 迁移失败（保持原状）: %s", e)
 
     def close(self):
-        """关闭当前线程的连接"""
+        """关闭当前线程的连接（PG 后端释放引擎连接池）"""
+        if self._settings.backend != BACKEND_SQLITE:
+            self._engine.dispose()
+            return
         conn = getattr(self._local, "conn", None)
         if conn is not None:
             conn.close()
@@ -474,6 +509,10 @@ class QIDataDB:
         门面 → ``MetaRepository.refresh``（QI-DL-032）。
         """
         return self._meta.refresh(table_name, source)
+
+    def grounding(self) -> GroundingRepository:
+        """确定性接地仓库（QI-DL-040）：DataGrounder 的点查 / 区间模板 / 宏观最新值读路径。"""
+        return self._grounding
 
     # ==================================================================
     # Read 方法 (供 app.py 调用)
