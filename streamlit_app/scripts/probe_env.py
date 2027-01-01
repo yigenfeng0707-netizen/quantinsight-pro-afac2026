@@ -58,7 +58,16 @@ _IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 DOWNLOAD_URL = "https://speed.cloudflare.com/__down?bytes={n}"
 TCP_TARGETS = {"tcp_8.8.8.8:53": ("8.8.8.8", 53), "tcp_1.1.1.1:80": ("1.1.1.1", 80)}
 
-PROBE_VERSION = 3
+PROBE_VERSION = 4
+# 回报的 QI_* 运行开关白名单——只放非敏感 flag，证明 Studio 明文变量真的注入了容器；
+# 任何密钥类变量都不得加入
+QI_FLAG_KEYS = ("QI_PERSIST", "QI_SNAP_DIR", "QI_SNAP_INTERVAL", "QI_SNAP_INCLUDE_QI",
+                "QI_DB_BACKEND", "QI_FIN_BOOTSTRAP", "QI_AUDIT_SINK", "QI_PROBE_DIR")
+
+
+def qi_flags() -> dict:
+    """当前进程里出现的 QI_* 运行开关（白名单），未设置的键不出现。"""
+    return {k: os.environ[k] for k in QI_FLAG_KEYS if k in os.environ}
 # 与数据契约（G7 dtype / Parquet 往返）绑定的传递依赖：不在 requirements.txt 里，但版本漂移会改变
 # read_sql 的 dtype 与 Arrow 往返结果，必须一并回报（pyarrow 已于 QI-DL-017 钉版为直接依赖，随 requirements 段回报）
 CONTRACT_EXTRA_PACKAGES = ("scipy", "tzdata")
@@ -595,8 +604,9 @@ def main(argv=None) -> int:
         "platform": platform.platform(),
         "machine": platform.machine(),
         "sqlite_version": sqlite3.sqlite_version,
-        # 包版本无论持久卷是否存在都回报：首次重建的容器日志就是 QI-DL-006 的取数口
-        "env": package_versions(),
+        # 包版本无论持久卷是否存在都回报：首次重建的容器日志就是 QI-DL-006 的取数口；
+        # flags：Studio 环境变量里与运维相关的 QI_* 开关（白名单，证明平台变量真的进了容器，QI-DL-022 E6 前置）
+        "env": {**package_versions(), "flags": qi_flags()},
         "base": str(base) if base else None,
     }
     try:

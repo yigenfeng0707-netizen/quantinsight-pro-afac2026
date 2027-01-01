@@ -84,6 +84,16 @@ def test_package_versions_falls_back_when_requirements_missing(probe_env, tmp_pa
     assert probe_env._dist_version("no-such-dist-qi-000") is None
 
 
+def test_qi_flags_whitelist_only(probe_env, monkeypatch):
+    """只回报白名单内的 QI_* 键：白名单外的变量（如可能的密钥类 QI_XXX_KEY）绝不出现。"""
+    monkeypatch.setenv("QI_PERSIST", "snapshot")
+    monkeypatch.setenv("QI_SOME_SECRET_KEY", "should-not-leak")
+    monkeypatch.delenv("QI_SNAP_DIR", raising=False)
+    flags = probe_env.qi_flags()
+    assert flags.get("QI_PERSIST") == "snapshot"
+    assert "QI_SOME_SECRET_KEY" not in flags and "QI_SNAP_DIR" not in flags
+
+
 def test_probe_output_carries_env_block_without_mnt(probe_env, tmp_path, monkeypatch, capsys):
     """本地 / 无持久卷也必须回报包版本（首次重建的容器日志是唯一取数口）。"""
     monkeypatch.delenv("QI_PROBE_DIR", raising=False)
@@ -92,7 +102,10 @@ def test_probe_output_carries_env_block_without_mnt(probe_env, tmp_path, monkeyp
     line = [ln for ln in capsys.readouterr().out.splitlines()
             if ln.startswith("[probe_env] ") and '"probe_version"' in ln][-1]
     result = json.loads(line[len("[probe_env] "):])
-    assert result["probe_version"] == probe_env.PROBE_VERSION == 3
+    assert result["probe_version"] == probe_env.PROBE_VERSION == 4
+    # QI_* 运行开关白名单回报：证明 Studio 平台变量真的进了容器（只回报白名单内的键）
+    assert isinstance(result["env"]["flags"], dict)
+    assert set(result["env"]["flags"]) <= set(probe_env.QI_FLAG_KEYS)
     assert result["skipped"]
     env = result["env"]
     assert env["packages"]["pandas"] and env["packages"]["pyarrow"]

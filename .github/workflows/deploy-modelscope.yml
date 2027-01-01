@@ -155,6 +155,57 @@ jobs:
           git push -f modelscope HEAD:master
           echo "Pushed to modelscope master"
 
+      # Studio 环境变量即代码：每次部署把期望的明文变量同步到创空间（幂等：缺失→POST，值不同→PUT，相同→跳过），
+      # 再由下一步 /deploy 重启生效。魔搭 OpenAPI（modelscope_hub tests/data/openapi.json）：
+      #   GET    /studios/{owner}/{repo}/variables → {success, data:{variables:[{key,value,description?}]}}
+      #   POST   同路径 body {key,value,description?}（已存在 409）    PUT 同路径 body {key,value,description?}
+      # 只放非敏感运行 flag；密钥走 /secrets 端点或 Studio Secrets，绝不进仓库。本步骤失败则中止——不触发 /deploy，
+      # 线上现有容器不受影响，也绝不带着旧变量配置重建。
+      - name: Sync Studio environment variables
+        env:
+          MS_TOKEN: ${{ secrets.MODELSCOPE_API_KEY }}
+          MS_OWNER: ${{ vars.MS_OWNER }}
+          MS_REPO: ${{ vars.MS_REPO_NAME }}
+        run: |
+          set -e
+          base="https://modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO/variables"
+          auth="Authorization: Bearer $MS_TOKEN"
+          ua="Mozilla/5.0"
+          # 期望的明文变量（KEY=VALUE|描述），一行一个；增删改只改这里。
+          desired() {
+            echo "QI_PERSIST=snapshot|持久化快照到 /mnt/workspace：每 300s 备份 users.db/audit.db，重启时若更新则还原（E1/E2/E4/E5 已实证，QI-DL-012/022）"
+          }
+          current=$(curl -s -H "$auth" -A "$ua" "$base")
+          if ! echo "$current" | jq -e '.success == true' >/dev/null 2>&1; then
+            echo "GET variables failed: ${current:0:300}"; exit 1
+          fi
+          echo "$current" | jq -r '.data.variables[]? | "existing: \(.key)=\(.value)"'
+          body() { jq -nc --arg k "$1" --arg v "$2" --arg d "$3" '{key:$k,value:$v,description:$d}'; }
+          changed=0
+          while IFS='|' read -r kv desc; do
+            [ -z "$kv" ] && continue
+            key="${kv%%=*}"; value="${kv#*=}"
+            cur=$(echo "$current" | jq -r --arg k "$key" '.data.variables[]? | select(.key==$k) | .value' | head -1)
+            if [ "$cur" = "$value" ]; then
+              echo "ok      $key (unchanged)"
+            elif [ -n "$cur" ]; then
+              code=$(curl -s -o /tmp/var.json -w "%{http_code}" -X PUT "$base" -H "$auth" -A "$ua" \
+                -H "Content-Type: application/json" -d "$(body "$key" "$value" "$desc")")
+              { [ "$code" = "200" ] || [ "$code" = "201" ]; } || { echo "PUT $key -> HTTP $code: $(cat /tmp/var.json)"; exit 1; }
+              echo "updated $key: $cur -> $value"; changed=1
+            else
+              code=$(curl -s -o /tmp/var.json -w "%{http_code}" -X POST "$base" -H "$auth" -A "$ua" \
+                -H "Content-Type: application/json" -d "$(body "$key" "$value" "$desc")")
+              if [ "$code" = "409" ]; then   # 已存在（列表快照过期）：退回 PUT
+                code=$(curl -s -o /tmp/var.json -w "%{http_code}" -X PUT "$base" -H "$auth" -A "$ua" \
+                  -H "Content-Type: application/json" -d "$(body "$key" "$value" "$desc")")
+              fi
+              { [ "$code" = "200" ] || [ "$code" = "201" ]; } || { echo "POST $key -> HTTP $code: $(cat /tmp/var.json)"; exit 1; }
+              echo "added   $key = $value"; changed=1
+            fi
+          done < <(desired)
+          echo "variables synced (changed=$changed)"
+
       - name: Trigger deploy (push alone does NOT rebuild)
         env:
           MS_TOKEN: ${{ secrets.MODELSCOPE_API_KEY }}
