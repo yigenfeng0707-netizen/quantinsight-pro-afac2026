@@ -155,10 +155,12 @@ def watch_deploy(repo: str, sha: str, timeout_min: float) -> int:
     last = None
     while True:
         r = gh_json("run", "view", str(run_id), "--repo", repo, "--json", "status,conclusion")
-        if (r["status"], r["conclusion"]) != last:
+        # gh CLI 返回小写 status（"completed" / "in_progress"）；统一大写后再比较
+        status = str(r.get("status") or "").upper()
+        if (status, r["conclusion"]) != last:
             log(f"{r['status']} {r['conclusion'] or ''}".rstrip())
-            last = (r["status"], r["conclusion"])
-        if r["status"] == "COMPLETED":
+            last = (status, r["conclusion"])
+        if status == "COMPLETED":
             if r["conclusion"] == "success":
                 log("重建成功")
                 return EXIT_OK

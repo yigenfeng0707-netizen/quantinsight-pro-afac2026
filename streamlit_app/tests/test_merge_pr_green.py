@@ -56,6 +56,23 @@ def test_unregistered_checks_wait(gate):
     assert gate.evaluate(_pr(None), REQ)[0] == "wait"
 
 
+def test_watch_deploy_accepts_lowercase_gh_completed_status(gate, monkeypatch):
+    # 回归（2027-01-01 实测）：gh CLI 返回小写 "completed"，旧代码比较 "COMPLETED" 导致假超时
+    calls = []
+
+    def fake_gh(*args):
+        calls.append(args)
+        if args[:2] == ("run", "list"):
+            return [{"databaseId": 12345}]
+        if args[:2] == ("run", "view"):
+            return {"status": "completed", "conclusion": "success"}
+        raise AssertionError(f"unexpected gh args: {args}")
+
+    monkeypatch.setattr(gate, "gh_json", fake_gh)
+    assert gate.watch_deploy("owner/repo", "abc1234", timeout_min=1) == gate.EXIT_OK
+    assert sum(1 for c in calls if c[:2] == ("run", "view")) == 1
+
+
 def test_head_rollup_reads_only_given_head_and_normalizes(gate, monkeypatch):
     seen = {}
 
