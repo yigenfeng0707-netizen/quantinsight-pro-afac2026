@@ -9,6 +9,7 @@
 名称                       默认      含义
 =========================  ========  ==========================================================
 QI_DB_BACKEND              sqlite    sqlite / postgres（本波只实现 sqlite；postgres 为枚举预留）
+QI_PG_DSN                   (空)      postgres 后端的连接串（postgresql+psycopg://…，经 Studio Secrets 注入；sqlite 忽略）
 QI_DB_BUSY_TIMEOUT_MS      5000      锁等待（busy_timeout）；QIDataDB 自身沿用历史 30s（见 from_env 参数）
 QI_STMT_READ_MS            5000      只读连接的单语句预算（progress handler 近似）
 QI_STMT_WRITE_MS           120000    写连接的单语句预算；0 = 关闭预算
@@ -21,7 +22,7 @@ QI_AUDIT_SPOOL_DIR         (空)      审计 spool 目录；空则 audit.db 同�
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
@@ -81,6 +82,7 @@ class DBSettings:
     sqlite_path: Optional[Path] = None
     users_path: Optional[Path] = None
     audit_db_path: Optional[Path] = None
+    pg_dsn: Optional[str] = field(default=None, repr=False)   # 含口令：不进 repr（postgres 后端连接串，QI_PG_DSN）
     audit_sink: str = AUDIT_SINK_SQLITE
     busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS
     stmt_read_ms: int = DEFAULT_STMT_READ_MS
@@ -103,6 +105,7 @@ class DBSettings:
             sqlite_path=Path(resolve_db_path()),
             users_path=Path(resolve_users_db_path()),
             audit_db_path=resolve_audit_db_path(),
+            pg_dsn=_env_str("QI_PG_DSN") or None,
             audit_sink=sink,
             busy_timeout_ms=max(0, _env_int("QI_DB_BUSY_TIMEOUT_MS", busy_timeout_default)),
             stmt_read_ms=max(0, _env_int("QI_STMT_READ_MS", DEFAULT_STMT_READ_MS)),

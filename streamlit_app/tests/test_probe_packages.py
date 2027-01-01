@@ -26,9 +26,10 @@ def probe_env():
 
 def test_requirement_names_parses_real_requirements(probe_env):
     names = probe_env.requirement_names()
-    # 真实 requirements.txt：18 个直接依赖（QI-DL-017 钉版后 pyarrow 升为直接依赖），注释行与版本约束都被剥掉
-    assert len(names) == 18 and len(set(names)) == 18
-    for must in ("pandas", "numpy", "pyarrow", "streamlit", "scikit-learn", "python-docx"):
+    # 真实 requirements.txt：19 个直接依赖（QI-DL-017 钉版后 pyarrow 升为直接依赖；QI-DL-032 加 sqlalchemy），
+    # 注释行与版本约束都被剥掉
+    assert len(names) == 19 and len(set(names)) == 19
+    for must in ("pandas", "numpy", "pyarrow", "streamlit", "sqlalchemy", "scikit-learn", "python-docx"):
         assert must in names
 
 
@@ -71,8 +72,8 @@ def test_package_versions_reads_installed_metadata_without_import(probe_env, mon
     assert list(pk)[-2:] == ["scipy", "tzdata"]
     # pyarrow 已钉版为直接依赖（QI-DL-017）：由 requirements 段回报，不再是 extras
     assert "pyarrow" in probe_env.requirement_names()
-    # 本 venv 装了 pandas / numpy / pyarrow / streamlit：版本串非空且形如 x.y.z
-    for name in ("pandas", "numpy", "pyarrow", "streamlit"):
+    # 本 venv 装了 pandas / numpy / pyarrow / streamlit / sqlalchemy：版本串非空且形如 x.y.z
+    for name in ("pandas", "numpy", "pyarrow", "streamlit", "sqlalchemy"):
         assert isinstance(pk[name], str) and pk[name].count(".") >= 1, (name, pk[name])
 
 

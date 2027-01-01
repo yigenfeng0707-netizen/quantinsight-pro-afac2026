@@ -60,6 +60,30 @@ def _apply_pragmas(conn: sqlite3.Connection, *, busy_timeout_ms: int, read_only:
     conn.execute("PRAGMA foreign_keys=ON")
 
 
+def _open_dbapi(path: Path, *, read_only: bool, busy_ms: int,
+                row_factory: Optional[type] = sqlite3.Row) -> sqlite3.Connection:
+    """打开裸 sqlite3 连接并施加 PRAGMA——``connection()`` 与 SQLAlchemy 的 ``creator``
+    （``db.engine.build_sa_engine``，QI-DL-032）共用这一份 URI / PRAGMA 逻辑。
+
+    ``row_factory=None`` 供 SQLAlchemy 路径：SA 自己包装行，不需要 ``sqlite3.Row``。
+    """
+    if read_only:
+        # 跨平台：Path.as_uri() 处理盘符 / 中文 / 空格（与 features/persistence._open_ro 一致）
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True,
+                               timeout=busy_ms / 1000.0, check_same_thread=False)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(path), timeout=busy_ms / 1000.0, check_same_thread=False)
+    try:
+        if row_factory is not None:
+            conn.row_factory = row_factory
+        _apply_pragmas(conn, busy_timeout_ms=busy_ms, read_only=read_only)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 @contextmanager
 def connection(*, path=None, settings: Optional[DBSettings] = None, write: bool = False,
                read_only: bool = False, timeout_ms: Optional[int] = None,
@@ -88,16 +112,8 @@ def connection(*, path=None, settings: Optional[DBSettings] = None, write: bool 
     else:
         budget_ms = int(stmt_budget_ms)
 
-    if read_only:
-        # 跨平台：Path.as_uri() 处理盘符 / 中文 / 空格（与 features/persistence._open_ro 一致）
-        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True,
-                               timeout=busy_ms / 1000.0, check_same_thread=False)
-    else:
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_path), timeout=busy_ms / 1000.0, check_same_thread=False)
+    conn = _open_dbapi(db_path, read_only=read_only, busy_ms=busy_ms)
     try:
-        conn.row_factory = sqlite3.Row
-        _apply_pragmas(conn, busy_timeout_ms=busy_ms, read_only=read_only)
         _install_stmt_budget(conn, budget_ms)
         if write:
             conn.execute("BEGIN IMMEDIATE")

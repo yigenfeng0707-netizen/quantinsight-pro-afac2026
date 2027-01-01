@@ -36,8 +36,9 @@ from typing import Optional
 import pandas as pd
 
 from db.config import BACKEND_SQLITE, DBSettings
+from db.engine import Engine
+from db.repo.meta import UPSERT_META_SQL, MetaRepository, meta_params
 from db.session import connection as _session_connection
-from db.timeutil import parse_ts
 
 logger = logging.getLogger(__name__)
 
@@ -339,6 +340,8 @@ class QIDataDB:
             logger.error("读取 DBSettings 失败，connection() 退回默认配置: %s", e)
             settings = DBSettings(busy_timeout_ms=30_000)
         self._settings = replace(settings, backend=BACKEND_SQLITE, sqlite_path=self._db_path)
+        # QI-DL-032：仓库层绑定到**本实例**的路径（显式 db_path / 测试 tmp 路径都能正确跟随），不读 env
+        self._meta = MetaRepository(engine=Engine(settings=self._settings))
         self._init_db()
 
     # ------------------------------------------------------------------
@@ -456,17 +459,12 @@ class QIDataDB:
 
     @staticmethod
     def _write_meta(conn: sqlite3.Connection, table_name: str, row_count: int, source: str = "akshare"):
-        """在 **给定连接的当前事务内** upsert data_meta（不 commit；供 A6 原子写路径复用）"""
-        conn.execute(
-            """INSERT INTO data_meta (table_name, last_updated, row_count, source)
-               VALUES (?, ?, ?, ?)
-               ON CONFLICT(table_name) DO UPDATE SET
-                   last_updated=excluded.last_updated,
-                   row_count=excluded.row_count,
-                   source=excluded.source
-            """,
-            (table_name, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), row_count, source),
-        )
+        """在 **给定连接的当前事务内** upsert data_meta（不 commit；供 A6 原子写路径复用）。
+
+        SQL 与 ``MetaRepository`` 共用 ``UPSERT_META_SQL``（``:name`` 参数，裸 sqlite3 连接原生支持），
+        迁移期不出现两份语义；调用方仍是其它 upsert 事务里的裸连接，故不走仓库的 ``write()``。
+        """
+        conn.execute(UPSERT_META_SQL, meta_params(table_name, row_count, source))
 
     def _update_meta(self, table_name: str, row_count: int, source: str = "akshare"):
         """更新 data_meta 表（独立事务）"""
@@ -475,11 +473,11 @@ class QIDataDB:
         conn.commit()
 
     def refresh_meta(self, table_name: str, source: str = "akshare") -> int:
-        """按表级 ``COUNT(*)`` 刷新 data_meta.row_count（A2：row_count 必须是表级总数，不能用单只股票行数）"""
-        with self.transaction() as conn:
-            total = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
-            self._write_meta(conn, table_name, int(total), source)
-        return int(total)
+        """按表级 ``COUNT(*)`` 刷新 data_meta.row_count（A2：row_count 必须是表级总数，不能用单只股票行数）
+
+        门面 → ``MetaRepository.refresh``（QI-DL-032）。
+        """
+        return self._meta.refresh(table_name, source)
 
     # ==================================================================
     # Read 方法 (供 app.py 调用)
@@ -779,7 +777,7 @@ class QIDataDB:
         return df
 
     def get_freshness(self, table_name: str) -> dict:
-        """查询数据新鲜度
+        """查询数据新鲜度（门面 → ``MetaRepository.get_freshness``，QI-DL-032）
 
         Args:
             table_name: 表名
@@ -787,34 +785,7 @@ class QIDataDB:
         Returns:
             {"last_updated": str|None, "row_count": int|None, "age_minutes": float|None}
         """
-        conn = self._thread_conn()
-        try:
-            row = conn.execute(
-                "SELECT last_updated, row_count FROM data_meta WHERE table_name = ?",
-                (table_name,),
-            ).fetchone()
-        except Exception as e:
-            logger.warning("读取 data_meta 失败 (%s): %s", table_name, e)
-            return {"last_updated": None, "row_count": None, "age_minutes": None}
-
-        if row is None:
-            return {"last_updated": None, "row_count": None, "age_minutes": None}
-
-        last_updated_str = row["last_updated"]
-        row_count = row["row_count"]
-
-        # A1：兼容 'YYYY-MM-DD HH:MM:SS' / ISO-T / 带微秒 三种 TEXT 时间戳（db.timeutil.parse_ts）
-        age_minutes = None
-        if last_updated_str:
-            last_updated = parse_ts(last_updated_str)
-            if last_updated is not None:
-                age_minutes = (datetime.now() - last_updated).total_seconds() / 60.0
-
-        return {
-            "last_updated": last_updated_str,
-            "row_count": row_count,
-            "age_minutes": age_minutes,
-        }
+        return self._meta.get_freshness(table_name)
 
     # ==================================================================
     # Write 方法 (供 refresh_data.py 调用)
