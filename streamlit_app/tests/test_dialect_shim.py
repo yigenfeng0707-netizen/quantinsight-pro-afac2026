@@ -84,3 +84,13 @@ def test_ts_to_str_handles_date_and_tz_and_none():
     assert ts_to_str(datetime(2024, 1, 1, 16, 30, tzinfo=timezone.utc)) == "2024-01-02 00:30:00"
     assert ts_to_str("2024-01-01 00:30:00") == "2024-01-01 00:30:00"
     assert ts_to_str(None) is None
+
+
+def test_engine_wrapper_dispose_releases_cached_sa_engines(tmp_path):
+    from db.engine import Engine
+    s = DBSettings(backend="sqlite", sqlite_path=tmp_path / "t.db")
+    e = Engine(settings=s)
+    e.sa(read_only=True)
+    e.sa(read_only=False)
+    e.dispose()
+    assert e._sa == {}

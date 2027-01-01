@@ -102,6 +102,14 @@ class Engine:
                 eng = self._sa[key] = build_sa_engine(self.settings, read_only=read_only)
             return eng
 
+    def dispose(self) -> None:
+        """释放本实例缓存的 ro/rw SQLAlchemy engine 连接池（PG pool_pre_ping / SQLite NullPool 均安全）。"""
+        with _LOCK:
+            cached = list(self._sa.values())
+            self._sa.clear()
+        for eng in cached:
+            eng.dispose()
+
     def describe(self) -> Dict[str, Any]:
         s = self.settings
         return {
