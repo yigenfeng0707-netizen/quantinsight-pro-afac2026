@@ -583,31 +583,28 @@ def _load_heavy_modules():
     _HEAVY_MODULES_LOADED = True
 
 # ============== 真实 LLM 接入 (B7) ==============
-def get_llm_config():
+def get_llm_config(exclude=None):
     """从 Streamlit Secrets 或环境变量读取 LLM 配置
 
-    V3.11 升级: 优化 LLM 优先级链, MiniMax 余额不足降级
-    支持 5 家 LLM 优先级: Qwen3.6-Plus > SenseNova > DeepSeek > MiniMax-M3 > GLM-4 > 离线兜底
+    QI-DL-042 多 provider 备选链（生产凭据经 Studio Secrets 以环境变量注入）：
+    LONGCAT（amd GLM-5.3-Flash，主用）> SenseNova（商汤，备选1）> SCNET（国家超算，备选2）
+    > Qwen3.6-Plus > StepFun > DeepSeek > MiniMax-M3 > GLM-4 > 离线兜底
 
-    V3.11 变更:
-    - MiniMax-M3 余额耗尽 (402 insufficient_balance), 降级到第 4 优先级
-    - SenseNova 升级到第 2 优先级 (速度快, 稳定)
-    - DeepSeek 升级到第 3 优先级 (deepseek-v4-pro, 能力强)
-    - 添加余额检测: 首次调用失败 (402/429) 后自动跳过该 provider
-
-    Qwen3.6-Plus 优势:
-    - 阿里云百炼最新旗舰模型, 综合能力最强
-    - 中文金融场景表现最优, 支持长上下文
-    - API 稳定, 国内延迟低
+    - secrets.toml 旧路径保持不变（本地兼容）
+    - 环境变量链见 ``ai.llm_env_config.ENV_PROVIDERS``；``exclude`` 可跳过本次请求已尝试/失败的 provider，
+      供 ``ai_qa_real`` 在同一问题内自动切换备选
+    - 余额不足/限流/鉴权失败（401/402/403/429）会标记 provider 失败并在后续请求跳过
     """
     config = {'provider': None, 'api_key': None, 'model': None, 'base_url': None, 'workspace_id': None}
 
-    # 读取已知的失败 provider 列表 (余额不足/限流等), 跳过它们
+    # 读取已知的失败 provider 列表 (余额不足/限流等), 跳过它们；并合并本次请求已尝试集合
     _failed_providers = set()
     try:
         _failed_providers = set(st.session_state.get('_llm_failed_providers', []))
     except Exception:
         pass
+    if exclude:
+        _failed_providers |= {str(x).upper() for x in exclude}
 
     def _try_provider(name, provider_key, default_model, default_url, extra_field=None):
         """尝试加载某个 provider 配置, 如果在失败列表中则跳过"""
@@ -649,6 +646,11 @@ def get_llm_config():
                      'https://api.longcat.chat/openai/v1/chat/completions'):
         return config
 
+    # 3.6 国家超算中心（GLM-5.3-Flash-Event，QI-DL-042 备选 2）
+    if _try_provider('scnet', 'SCNET', 'GLM-5.3-Flash-Event',
+                     'https://api.scnet.cn/api/llm/v1/chat/completions'):
+        return config
+
     # 4. DeepSeek (BACKUP 3)
     if _try_provider('deepseek', 'DEEPSEEK', 'deepseek-chat',
                      'https://api.deepseek.com/chat/completions'):
@@ -664,43 +666,12 @@ def get_llm_config():
                      'https://open.bigmodel.cn/api/paas/v4/chat/completions'):
         return config
 
-    # 备选环境变量 (本地测试) - V3.11 同样调整优先级
-    if os.environ.get('QWEN_API_KEY'):
-        config['provider'] = 'qwen'
-        config['api_key'] = os.environ['QWEN_API_KEY']
-        config['model'] = os.environ.get('QWEN_MODEL', 'qwen3.6-plus')
-        config['base_url'] = os.environ.get('QWEN_BASE_URL', 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions')
-    elif os.environ.get('SENSENOVA_API_KEY'):
-        config['provider'] = 'sensenova'
-        config['api_key'] = os.environ['SENSENOVA_API_KEY']
-        config['model'] = os.environ.get('SENSENOVA_MODEL', 'sensenova-6.7-flash-lite')
-        config['base_url'] = os.environ.get('SENSENOVA_BASE_URL', 'https://token.sensenova.cn/v1/chat/completions')
-    elif os.environ.get('STEPFUN_API_KEY'):
-        config['provider'] = 'stepfun'
-        config['api_key'] = os.environ['STEPFUN_API_KEY']
-        config['model'] = os.environ.get('STEPFUN_MODEL', 'step-3.7-flash')
-        config['base_url'] = os.environ.get('STEPFUN_BASE_URL', 'https://api.stepfun.com/v1/chat/completions')
-    elif os.environ.get('LONGCAT_API_KEY'):
-        # QI-DL-042：Studio Secrets 以环境变量注入（不再写 .streamlit/secrets.toml 进公开仓库）
-        config['provider'] = 'longcat'
-        config['api_key'] = os.environ['LONGCAT_API_KEY']
-        config['model'] = os.environ.get('LONGCAT_MODEL', 'LongCat-2.5')
-        config['base_url'] = os.environ.get('LONGCAT_BASE_URL', 'https://api.longcat.chat/openai/v1/chat/completions')
-    elif os.environ.get('DEEPSEEK_API_KEY'):
-        config['provider'] = 'deepseek'
-        config['api_key'] = os.environ['DEEPSEEK_API_KEY']
-        config['model'] = os.environ.get('DEEPSEEK_MODEL', 'deepseek-chat')
-        config['base_url'] = os.environ.get('DEEPSEEK_BASE_URL', 'https://api.deepseek.com/chat/completions')
-    elif os.environ.get('MINIMAX_API_KEY'):
-        config['provider'] = 'minimax'
-        config['api_key'] = os.environ['MINIMAX_API_KEY']
-        config['model'] = os.environ.get('MINIMAX_MODEL', 'MiniMax-M3')
-        config['base_url'] = os.environ.get('MINIMAX_BASE_URL', 'https://api.minimaxi.com/v1/chat/completions')
-    elif os.environ.get('GLM_API_KEY'):
-        config['provider'] = 'glm'
-        config['api_key'] = os.environ['GLM_API_KEY']
-        config['model'] = os.environ.get('GLM_MODEL', 'glm-4-plus')
-        config['base_url'] = os.environ.get('GLM_BASE_URL', 'https://open.bigmodel.cn/api/paas/v4/chat/completions')
+    # 备选环境变量链（QI-DL-042：生产凭据经 Studio Secrets 以环境变量注入容器，不再写公开 secrets.toml）
+    # 顺序：LONGCAT（amd 主用）→ SENSENOVA（商汤备选1）→ SCNET（超算备选2）→ QWEN → STEPFUN → DEEPSEEK → MINIMAX → GLM
+    from ai.llm_env_config import pick_env_llm_config
+    env_cfg = pick_env_llm_config(skip=_failed_providers)
+    if env_cfg:
+        config.update(env_cfg)
 
     return config
 
@@ -810,7 +781,7 @@ def _fetch_market_context() -> str:
     return "\n".join(context_parts) if context_parts else ""
 
 
-def ai_qa_real(question, config, timeout=90, history=None):  # V3.14: 30→90秒, qwen3.6-plus需要更长响应时间
+def ai_qa_real(question, config, timeout=90, history=None, _tried=None):  # V3.14: 30→90秒, qwen3.6-plus需要更长响应时间
     """真实 LLM 调用 (SenseNova / DeepSeek / Qwen)
 
     Args:
@@ -860,7 +831,9 @@ def ai_qa_real(question, config, timeout=90, history=None):  # V3.14: 30→90秒
     messages.append({'role': 'user', 'content': question})
 
     # Reasoning models need more tokens (thinking + answer)
-    is_reasoning = 'v4' in config['model'] or 'r1' in config['model'] or 'reasoner' in config['model'] or '3.7' in config['model'] or 'max' in config['model'].lower()
+    is_reasoning = ('v4' in config['model'] or 'r1' in config['model'] or 'reasoner' in config['model']
+                    or '3.7' in config['model'] or 'max' in config['model'].lower()
+                    or config.get('provider') == 'scnet')  # 国家超算 Flash-Event 为 reasoning 模型，需更多 token
     payload = {
         'model': config['model'],
         'messages': messages,
@@ -879,10 +852,10 @@ def ai_qa_real(question, config, timeout=90, history=None):  # V3.14: 30→90秒
 
     try:
         resp = requests.post(config['base_url'], headers=headers, json=payload, timeout=timeout)
-        # V3.11: 检测余额不足/限流, 自动标记失败并降级
-        if resp.status_code in (402, 429):
+        # V3.11: 检测余额不足/限流/鉴权失败, 自动标记失败并降级（QI-DL-042：401/403 也视为该 key 不可用）
+        if resp.status_code in (401, 402, 403, 429):
             _mark_llm_failed(config['provider'].upper())
-            raise RuntimeError(f"LLM {config['provider']} 返回 {resp.status_code} (余额不足/限流), 已标记降级")
+            raise RuntimeError(f"LLM {config['provider']} 返回 {resp.status_code} (余额不足/限流/鉴权失败), 已标记降级")
         resp.raise_for_status()
         result = resp.json()
 
@@ -935,6 +908,18 @@ def ai_qa_real(question, config, timeout=90, history=None):  # V3.14: 30→90秒
             'reasoning': reasoning[:300] if reasoning else '',
         }
     except Exception as e:
+        # QI-DL-042 备选链：同一问题内最多尝试 3 个 provider（LONGCAT → SENSENOVA → SCNET → …），
+        # 限流/鉴权失败已在上方永久标记；超时/5xx 只跳过本次请求，不永久拉黑
+        tried = set(_tried or ()) | {str(config.get('provider') or '')}
+        if len(tried) < 3:
+            try:
+                next_cfg = get_llm_config(exclude=tried)
+            except Exception:
+                next_cfg = None
+            if next_cfg and next_cfg.get('api_key') and str(next_cfg.get('provider') or '') not in tried:
+                logger.warning("LLM provider %s 失败（%s），自动切换备选 %s",
+                               config.get('provider'), e, next_cfg.get('provider'))
+                return ai_qa_real(question, next_cfg, timeout=timeout, history=history, _tried=tried)
         raise RuntimeError(f"LLM 调用失败 ({config['provider']}): {e}")
 
 # ============== 页面配置 ==============

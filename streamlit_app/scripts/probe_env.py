@@ -65,7 +65,7 @@ QI_FLAG_KEYS = ("QI_PERSIST", "QI_SNAP_DIR", "QI_SNAP_INTERVAL", "QI_SNAP_INCLUD
                 "QI_DB_BACKEND", "QI_FIN_BOOTSTRAP", "QI_AUDIT_SINK", "QI_PROBE_DIR")
 # QI-DL-042：只回报存在性（True/False），永不回报值——用于验证 Studio Secrets 真的以环境变量注入容器
 SECRET_ENV_KEYS = ("QWEN_API_KEY", "SENSENOVA_API_KEY", "STEPFUN_API_KEY", "LONGCAT_API_KEY",
-                   "LLM_API_KEY", "QVERIS_API_KEY", "QI_PG_DSN", "QI_SECRET_PROBE")
+                   "SCNET_API_KEY", "LLM_API_KEY", "QVERIS_API_KEY", "QI_PG_DSN", "QI_SECRET_PROBE")
 
 
 def qi_flags() -> dict:

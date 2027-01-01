@@ -74,7 +74,8 @@ SMOKE_PAGES = [
 # 不应影响冒烟的环境变量：LLM 密钥（AI 页走 mock）、后台财报引导线程（出网）
 _UNSET_ENV = (
     "QI_FIN_BOOTSTRAP",
-    "QWEN_API_KEY", "SENSENOVA_API_KEY", "STEPFUN_API_KEY", "DEEPSEEK_API_KEY", "MINIMAX_API_KEY", "GLM_API_KEY",
+    "QWEN_API_KEY", "SENSENOVA_API_KEY", "STEPFUN_API_KEY", "LONGCAT_API_KEY", "SCNET_API_KEY",
+    "DEEPSEEK_API_KEY", "MINIMAX_API_KEY", "GLM_API_KEY",
 )
 
 # 页面会把运行期 JSON 写到仓库根目录下的固定目录（模块级常量，相对 __file__）：冒烟一律改道 tmp，不碰本地状态。
