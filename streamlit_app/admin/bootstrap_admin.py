@@ -47,37 +47,24 @@ def bootstrap_admin(username: str = 'admin', password: str = None):
     if user:
         print(f'Admin user "{username}" already exists (id={user["id"]})')
         # Ensure admin flag
-        with db._conn() as conn:
-            conn.execute("UPDATE users SET is_admin=1 WHERE username=?", (username,))
+        db.set_admin(username)
         print('Admin flag confirmed.')
         return
 
     # Check if username exists with different password -> reset it
-    with db._conn() as conn:
-        row = conn.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
-        if row:
-            print(f'User "{username}" exists, resetting password & promoting to admin...')
-            from auth.database import _hash_password
-            conn.execute(
-                "UPDATE users SET is_admin=1, password_hash=? WHERE username=?",
-                (_hash_password(password), username)
-            )
-            print('Done.')
-            print(f'   New password: {password}')
-            return
+    if db.get_user_by_username(username):
+        print(f'User "{username}" exists, resetting password & promoting to admin...')
+        db.reset_password(username, password)
+        print('Done.')
+        print(f'   New password: {password}')
+        return
 
     # Create new admin user
-    from auth.database import _hash_password
-    from datetime import datetime
-    now = datetime.now().isoformat()
-    pw_hash = _hash_password(password)
-
-    with db._conn() as conn:
-        conn.execute(
-            "INSERT INTO users (username, email, password_hash, created_at, is_admin, trial_used) "
-            "VALUES (?,?,?,?,1,0)",
-            (username, 'admin@insightquant.com', pw_hash, now)
-        )
+    res = db.create_user(username, password, email='admin@insightquant.com')
+    if not res.get('ok'):
+        print(f'❌ 创建管理员失败: {res.get("error")}')
+        return
+    db.set_admin(username)
     print(f'✅ Admin user created: {username}')
     print(f'   Password: {password}')
     print('   ⚠️  Please change the password after first login!')
