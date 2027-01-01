@@ -60,11 +60,18 @@ from typing import Any, Callable, Optional
 import numpy as np
 import pandas as pd
 
+from features.mini_racer_guard import install as _install_mini_racer_guard
+
 __version__ = "1.0.0"
 __author__ = "QuantInsight Pro Team"
 __license__ = "MIT"
 
 logger = logging.getLogger(__name__)
+
+# akshare 的 stock_zh_index_daily 走 py_mini_racer（V8）；本模块用 ThreadPoolExecutor 并发采集，异常路径下
+# V8 要等循环 GC 释放、而 GC 可在任意线程触发 → 跨线程 mr_free_context 段错误。守卫见
+# features/mini_racer_guard.py；独立脚本进程不经 app.py / features.*，须在此自行装上（幂等）。
+_install_mini_racer_guard()
 
 
 # ============================================================================
