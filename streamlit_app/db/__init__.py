@@ -7,7 +7,7 @@
 - ``get_engine()`` / ``dispose()`` / ``Engine.sa()``   引擎描述单例 + 懒建的 SQLAlchemy engine（db.engine）
 - ``parse_ts()``   三种 TEXT 时间戳兼容（db.timeutil）
 - ``AuditEvent`` / ``get_audit_sink()`` / sinks   审计（db.audit）
-- ``db.repo``   仓库层（Repository 基类 + 各领域仓库），**按需 import**：SQLAlchemy 只在进仓库层时加载
+- ``db.repo``   仓库层（Repository 基类 + Meta / Predictions / Fundamentals / MarketData），**按需 import**：SQLAlchemy 只在进仓库层时加载
 """
 
 from db.config import DBSettings, resolve_audit_db_path  # noqa: F401
