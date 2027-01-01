@@ -189,8 +189,10 @@ jobs:
             case "$status" in
               Running)
                 echo "=== Studio is RUNNING ==="; exit 0 ;;
-              Failed|Error)
-                echo "=== Build FAILED ==="; exit 1 ;;
+              # 魔搭构建失败的状态是 BuildFailed（2027-01-01 实测）——此前只匹配 Failed|Error，
+              # 导致失败后空转 30 轮 × 30s 才报超时
+              Failed|Error|BuildFailed|BuildError)
+                echo "=== Build FAILED (status=$status) ==="; exit 1 ;;
             esac
             sleep 30
           done
@@ -273,6 +275,14 @@ jobs:
           build_txt = text_of("build.json")
           if build_txt:
               (out / "build_tail.txt").write_text("\n".join(build_txt.splitlines()[-80:]) + "\n", encoding="utf-8")
+          # 容器从未启动（探针 0 行）= 构建阶段就失败了：直接把 build 日志尾部打进步骤日志，
+          # 不必等 if: failure() 的后续步骤（实测在 Monitor 失败后该步骤被 skip），也不必下 artifact
+          if not probe and build_txt:
+              print("=== build log tail (container never started; last 50 lines) ===")
+              for ln in build_txt.splitlines()[-50:]:
+                  print(ln[:400])
+          elif not probe and not build_txt:
+              print("=== no probe lines and no build log captured ===")
           EOF
       - name: Show build log tail on failure
         if: failure()

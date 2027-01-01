@@ -12,8 +12,13 @@ WORKDIR /app
 
 # 先装依赖（利用层缓存）
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt \
-    -i https://pypi.tuna.tsinghua.edu.cn/simple
+# 清华镜像偶发返回"200 但空"的索引页（2027-01-01 13:02 实测：pip 报 streamlit==1.69.0 … from versions: none，
+# 几分钟后同一版本可装），而 pip 自带重试只覆盖连接错误、不覆盖这种空响应——故整条命令重试 3 次；
+# 三次都失败则构建失败（末尾 [ "$ok" = 1 ] 决定退出码，不能让循环吞掉失败）。
+RUN ok=0; for i in 1 2 3; do \
+      pip install --no-cache-dir -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple && { ok=1; break; }; \
+      echo "[deps] pip install attempt $i failed; retrying in 20s"; sleep 20; \
+    done; [ "$ok" = 1 ]
 
 # 应用代码 + 数据库（qi_data_db.gz 随仓库携带，启动时由 entrypoint.sh 解压）
 COPY . .
