@@ -490,6 +490,19 @@ def test_snapshot_service_startup_and_periodic_snapshots(tmp_path):
                 break
             time.sleep(0.1)
         assert m["reason"] == "periodic"
+
+        # 启动后新写入的行无需重启也应被随后的周期快照捕获（验证 60s 级 RPO 机制）
+        conn = sqlite3.connect(str(local))
+        conn.execute("INSERT INTO users (name) VALUES ('after_startup')")
+        conn.commit()
+        conn.close()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            m = json.loads(mpath.read_text(encoding="utf-8"))
+            if m.get("reason") == "periodic" and m.get("tables", {}).get("users") == 4:
+                break
+            time.sleep(0.1)
+        assert m["reason"] == "periodic" and m["tables"]["users"] == 4
     finally:
         atexit.unregister(svc.final_snapshot)
         svc.stop()
