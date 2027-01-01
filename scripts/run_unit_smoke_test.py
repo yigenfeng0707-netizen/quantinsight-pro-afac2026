@@ -37,8 +37,10 @@ MODULES = [
 
 
 def run_pytest() -> dict:
+    # tests/：QI-DL-011/012 启动顺序、持久化快照、懒实例化、prepare_db / probe_env（conftest 注入 sys.path）
     r = subprocess.run(
-        [sys.executable, "-m", "pytest", "test_backtest_engine.py", "test_data_pipeline.py", "-q", "--tb=no"],
+        [sys.executable, "-m", "pytest", "test_backtest_engine.py", "test_data_pipeline.py",
+         "tests", "-q", "--tb=no"],
         cwd=APP,
         capture_output=True,
         text=True,
