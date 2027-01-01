@@ -1,7 +1,7 @@
 # 数据库门禁（QI-DL-031 后半项）：在 GitHub Actions 的 PostgreSQL 17 service container 上持续验证
 # deploy/pg 的 SQLite → PG 迁移工件（01 建库 → 02 迁移 → 03 PG 侧校验 → 04 逐行逐位对账 → 05 权限/护栏自检）。
 # 入口与本地完全相同：deploy/pg/ci_run.sh；任一步非零退出、或 04/05 缺少 "RESULT: PASS" 行 → 本 job 失败。
-# 触发：deploy/pg/**、两个源库或本文件变化的 push / PR（main）；亦可手动触发。
+# 触发：deploy/pg/**、streamlit_app/db/**（QI-DL-033/034 PG 仓库集成测试）、两个源库或本文件变化的 push / PR（main）；亦可手动触发。
 
 name: DB Gates
 
@@ -10,6 +10,8 @@ on:
     branches: [main]
     paths:
       - 'deploy/pg/**'
+      - 'streamlit_app/db/**'
+      - 'streamlit_app/tests/test_pg_repository_integration.py'
       - 'streamlit_app/data/qi_data.db'
       - 'streamlit_app/data/users.db'
       - '.github/workflows/db-gates.yml'
@@ -17,6 +19,8 @@ on:
     branches: [main]
     paths:
       - 'deploy/pg/**'
+      - 'streamlit_app/db/**'
+      - 'streamlit_app/tests/test_pg_repository_integration.py'
       - 'streamlit_app/data/qi_data.db'
       - 'streamlit_app/data/users.db'
       - '.github/workflows/db-gates.yml'
@@ -71,7 +75,9 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install --no-cache-dir "psycopg[binary]" psycopg_pool numpy pandas sqlalchemy tzdata
+          # 与 G7 契约 / 线上镜像同一套钉版 pandas/numpy/pyarrow（streamlit_app/requirements.txt），
+          # 额外补 PG 驱动/连接池与 pytest
+          pip install --no-cache-dir -r streamlit_app/requirements.txt "psycopg[binary]" psycopg_pool tzdata pytest
 
       - name: Show PostgreSQL version
         # job 上下文只在步骤级可用；job.services.postgres.id = service container 的 docker 容器 ID
@@ -84,6 +90,17 @@ jobs:
         env:
           PG_CONTAINER: ${{ job.services.postgres.id }}
         run: bash deploy/pg/ci_run.sh
+
+      - name: Run QI-DL-033/034 PG repository integration tests (qi_app role + G7-PG contract)
+        working-directory: streamlit_app
+        env:
+          QI_TEST_PG_DSN: postgresql://qi_app:${{ env.QI_APP_PW }}@127.0.0.1:5432/qi
+          QI_TEST_PG_SQLITE_DB: ${{ github.workspace }}/streamlit_app/data/qi_data.db
+          TZ: Asia/Shanghai
+          PYTHONIOENCODING: utf-8
+        run: |
+          python -m pytest tests/test_pg_repository_integration.py tests/test_dialect_shim.py \
+            -q -p no:cacheprovider --tb=short
 
       - name: Upload logs
         if: always()

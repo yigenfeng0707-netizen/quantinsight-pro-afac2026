@@ -297,22 +297,24 @@ from contextlib import contextmanager
 
 
 @contextmanager
-def _broken_to_sql():
-    """注入 to_sql 中途失败（A6 原子性验证）"""
-    def boom(self, *a, **k):
-        raise RuntimeError("injected to_sql failure")
-    orig = pd.DataFrame.to_sql
-    pd.DataFrame.to_sql = boom
+def _broken_insert():
+    """注入事务内 INSERT 失败（A6 原子性验证；QI-DL-033 后写路径为显式 INSERT，不再走 to_sql）"""
+    from db.repo import market_data as md_mod
+    orig = md_mod.insert_into_sql
+
+    def boom(*a, **k):
+        raise RuntimeError("injected insert failure")
+    md_mod.insert_into_sql = boom
     try:
         yield
     finally:
-        pd.DataFrame.to_sql = orig
+        md_mod.insert_into_sql = orig
 
 
 def test_a6_stock_spot_replace_is_atomic(qi_db):
     qi_db.upsert_stock_spot(_spot(["600519", "000001", "300750"]))
     meta_before = _meta(qi_db, "stock_spot")
-    with _broken_to_sql(), pytest.raises(RuntimeError, match="injected"):
+    with _broken_insert(), pytest.raises(RuntimeError, match="injected"):
         qi_db.upsert_stock_spot(_spot(["600519"]))                   # 中途失败
     assert _count(qi_db, "stock_spot") == 3                           # 旧数据原样在
     assert _meta(qi_db, "stock_spot") == meta_before                  # meta 未过期
@@ -329,7 +331,7 @@ def test_a6_sector_flow_replace_is_atomic(qi_db):
         qi_db._write_meta(c, "sector_flow", 2)
     meta_before = _meta(qi_db, "sector_flow")
     sf = pd.DataFrame({"板块名称": ["银行", "证券"], "涨跌幅": [1, 2], "净流入": [10, 20], "领涨股": ["a", "b"]})
-    with _broken_to_sql(), pytest.raises(RuntimeError, match="injected"):
+    with _broken_insert(), pytest.raises(RuntimeError, match="injected"):
         qi_db.upsert_sector_flow(sf)
     assert _count(qi_db, "sector_flow") == 2                           # 今日旧行未被删
     assert _meta(qi_db, "sector_flow") == meta_before
@@ -345,7 +347,7 @@ def test_a6_concept_board_replace_is_atomic(qi_db):
         qi_db._write_meta(c, "concept_board", 1, source="static_demo")
     meta_before = _meta(qi_db, "concept_board")
     cb = pd.DataFrame({"板块名称": ["AI", "机器人"], "涨跌幅": [1, 2], "净流入": [10, 20], "领涨股": ["a", "b"]})
-    with _broken_to_sql(), pytest.raises(RuntimeError, match="injected"):
+    with _broken_insert(), pytest.raises(RuntimeError, match="injected"):
         qi_db.upsert_concept_board(cb, source="eastmoney")
     assert _count(qi_db, "concept_board") == 1 and _meta(qi_db, "concept_board") == meta_before
     qi_db.upsert_concept_board(cb, source="eastmoney")

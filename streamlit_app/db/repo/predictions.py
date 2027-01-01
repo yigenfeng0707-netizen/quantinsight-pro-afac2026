@@ -15,32 +15,44 @@ from typing import Optional
 import pandas as pd
 from sqlalchemy import text
 
+from db.dialect import date_expr, ts_expr
 from db.repo.base import Repository
+from db.shim import apply_frame_shim
 
 logger = logging.getLogger(__name__)
 
 PREDLOG_UNIQUE_INDEX = "ux_predictions_log_key"
+PREDLOG_PG_CONSTRAINT = "predictions_log_uniq"   # 01_schema.sql 中的 UNIQUE (model_id, asof_date, code) 约束名
 
-_APPEND_SQL = """INSERT INTO predictions_log (ts, model_id, code, asof_date, pred_20d)
-    VALUES (:ts, :model_id, :code, :asof_date, :pred_20d)"""
+
+def _append_sql(is_pg: bool) -> str:
+    return (f"INSERT INTO predictions_log (ts, model_id, code, asof_date, pred_20d) "
+            f"VALUES ({ts_expr('ts', is_pg)}, :model_id, :code, {date_expr('asof_date', is_pg)}, :pred_20d)")
+
+
 # 幂等 upsert：COALESCE 保住旧值，不因新批次的 NULL 擦掉已有预测
-_UPSERT_SQL = """INSERT INTO predictions_log (ts, model_id, code, asof_date, pred_20d)
-    VALUES (:ts, :model_id, :code, :asof_date, :pred_20d)
+def _upsert_sql(is_pg: bool) -> str:
+    return f"""INSERT INTO predictions_log (ts, model_id, code, asof_date, pred_20d)
+    VALUES ({ts_expr('ts', is_pg)}, :model_id, :code, {date_expr('asof_date', is_pg)}, :pred_20d)
     ON CONFLICT(model_id, code, asof_date) DO UPDATE SET
         ts=excluded.ts,
         pred_20d=COALESCE(excluded.pred_20d, predictions_log.pred_20d)"""
 
-# SQLite 专属：PG 侧唯一约束在 01_schema.sql 里、不可被"中止"，无需探测（QI-DL-033 按方言分支）
+
+# SQLite 专属：探测 ux_predictions_log_key 索引；PG 侧探测 01_schema.sql 建的唯一约束（同名索引自动建）
 _HAS_INDEX_SQLITE = "SELECT 1 FROM sqlite_master WHERE type='index' AND name=:name"
+_HAS_CONSTRAINT_PG = "SELECT 1 FROM pg_constraint WHERE conname = :name AND contype = 'u'"
 
 
 def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def has_unique_index(conn) -> bool:
-    """唯一索引是否就绪（决定 upsert 还是回退追加）。"""
-    return conn.execute(text(_HAS_INDEX_SQLITE), {"name": PREDLOG_UNIQUE_INDEX}).first() is not None
+def has_unique_index(conn, *, is_pg: bool = False) -> bool:
+    """唯一索引/约束是否就绪（决定 upsert 还是回退追加）。默认 sqlite 保持原签名行为。"""
+    sql, name = ((_HAS_CONSTRAINT_PG, PREDLOG_PG_CONSTRAINT) if is_pg
+                 else (_HAS_INDEX_SQLITE, PREDLOG_UNIQUE_INDEX))
+    return conn.execute(text(sql), {"name": name}).first() is not None
 
 
 class PredictionsRepository(Repository):
@@ -58,12 +70,12 @@ class PredictionsRepository(Repository):
                    for c, d, p in rows]
         try:
             with self.write() as conn:
-                if has_unique_index(conn):
-                    conn.execute(text(_UPSERT_SQL), payload)
+                if has_unique_index(conn, is_pg=self.is_pg):
+                    conn.execute(text(_upsert_sql(self.is_pg)), payload)
                 else:
-                    logger.warning("predictions_log 缺少唯一索引 %s（A3 迁移被中止），本次回退为追加写入 %d 行",
-                                   PREDLOG_UNIQUE_INDEX, len(payload))
-                    conn.execute(text(_APPEND_SQL), payload)
+                    logger.warning("predictions_log 缺少唯一索引/约束（A3 迁移被中止），本次回退为追加写入 %d 行",
+                                   len(payload))
+                    conn.execute(text(_append_sql(self.is_pg)), payload)
         except Exception as e:
             logger.error("log_predictions 失败: %s", e)
         return len(payload)
@@ -82,4 +94,5 @@ class PredictionsRepository(Repository):
         except Exception as e:
             logger.warning("读取 predictions_log 失败: %s", e)
             return None
+        df = apply_frame_shim(df, is_pg=self.is_pg)
         return None if df.empty else df

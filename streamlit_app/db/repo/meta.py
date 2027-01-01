@@ -20,7 +20,9 @@ from typing import Optional
 import pandas as pd
 from sqlalchemy import Connection, text
 
+from db.dialect import json_expr, ts_expr
 from db.repo.base import Repository
+from db.shim import apply_frame_shim, ts_to_str
 from db.timeutil import parse_ts
 
 logger = logging.getLogger(__name__)
@@ -38,6 +40,25 @@ UPSERT_META_SQL = """INSERT INTO data_meta (table_name, last_updated, row_count,
 LOG_QUALITY_SQL = "INSERT INTO quality_log (ts, overall, details_json) VALUES (:ts, :overall, :details_json)"
 GET_QUALITY_LOG_SQL = "SELECT ts, overall, details_json FROM quality_log ORDER BY id DESC LIMIT :limit"
 
+
+def upsert_meta_sql(is_pg: bool) -> str:
+    """``is_pg=False`` 返回与裸 sqlite3 共用的 ``UPSERT_META_SQL``（逐字不变）。"""
+    if not is_pg:
+        return UPSERT_META_SQL
+    return f"""INSERT INTO data_meta (table_name, last_updated, row_count, source)
+    VALUES (:table_name, {ts_expr('last_updated', True)}, :row_count, :source)
+    ON CONFLICT(table_name) DO UPDATE SET
+        last_updated=excluded.last_updated,
+        row_count=excluded.row_count,
+        source=excluded.source"""
+
+
+def log_quality_sql(is_pg: bool) -> str:
+    if not is_pg:
+        return LOG_QUALITY_SQL
+    return (f"INSERT INTO quality_log (ts, overall, details_json) "
+            f"VALUES ({ts_expr('ts', True)}, :overall, {json_expr('details_json', True, jsonb=True)})")
+
 _EMPTY_FRESHNESS = {"last_updated": None, "row_count": None, "age_minutes": None}
 
 
@@ -53,9 +74,9 @@ def meta_params(table_name: str, row_count: int, source: str = "akshare", *,
 
 
 def upsert(conn: Connection, table_name: str, row_count: int, source: str = "akshare",
-           *, now: Optional[str] = None) -> None:
-    """在**调用方当前写事务内** upsert 一行 data_meta（不 commit）。"""
-    conn.execute(text(UPSERT_META_SQL), meta_params(table_name, row_count, source, now=now))
+           *, now: Optional[str] = None, is_pg: bool = False) -> None:
+    """在**调用方当前写事务内** upsert 一行 data_meta（不 commit）。``is_pg`` 默认 False 兼容既有调用。"""
+    conn.execute(text(upsert_meta_sql(is_pg)), meta_params(table_name, row_count, source, now=now))
 
 
 class MetaRepository(Repository):
@@ -75,10 +96,13 @@ class MetaRepository(Repository):
         if row is None:
             return dict(_EMPTY_FRESHNESS)
 
-        last_updated_str = row["last_updated"]
+        last_updated_str = ts_to_str(row["last_updated"])
         age_minutes = None
         if last_updated_str:
-            last_updated = parse_ts(last_updated_str)
+            try:
+                last_updated = parse_ts(last_updated_str)
+            except (ValueError, TypeError):  # QI-DL-034：非文本时间类型/格式不炸出 get_freshness
+                last_updated = None
             if last_updated is not None:
                 age_minutes = (datetime.now() - last_updated).total_seconds() / 60.0
         return {"last_updated": last_updated_str, "row_count": row["row_count"], "age_minutes": age_minutes}
@@ -89,7 +113,7 @@ class MetaRepository(Repository):
             raise ValueError(f"data_meta.refresh：非法表名 {table_name!r}")
         with self.write() as conn:
             total = int(conn.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar())
-            upsert(conn, table_name, total, source)
+            upsert(conn, table_name, total, source, is_pg=self.is_pg)
         return total
 
     # ------------------------------------------------------------------ quality_log（数据质量门禁结果）
@@ -98,7 +122,7 @@ class MetaRepository(Repository):
         """写一条质量门禁结果（production_check / data_quality 调用）。失败只记日志不抛（门面历史契约）。"""
         try:
             with self.write() as conn:
-                conn.execute(text(LOG_QUALITY_SQL),
+                conn.execute(text(log_quality_sql(self.is_pg)),
                              {"ts": now or _now_iso(), "overall": overall,
                               "details_json": json.dumps(details, ensure_ascii=False)})
         except Exception as e:
@@ -112,4 +136,5 @@ class MetaRepository(Repository):
         except Exception as e:
             logger.warning("读取 quality_log 失败: %s", e)
             return None
+        df = apply_frame_shim(df, is_pg=self.is_pg)
         return None if df.empty else df

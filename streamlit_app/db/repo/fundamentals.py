@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime
 from typing import Optional
@@ -16,18 +15,26 @@ from typing import Optional
 import pandas as pd
 from sqlalchemy import text
 
+from db.dialect import date_expr, json_expr, ts_expr
 from db.repo.base import Repository
+from db.shim import apply_frame_shim, json_loads_flexible
 
 logger = logging.getLogger(__name__)
 
 _GET_PROFILE_SQL = "SELECT data_json FROM stock_profile WHERE code = :code"
-_UPSERT_PROFILE_SQL = """INSERT INTO stock_profile (code, data_json, updated_at)
-    VALUES (:code, :data_json, :updated_at)
+
+
+def _upsert_profile_sql(is_pg: bool) -> str:
+    return f"""INSERT INTO stock_profile (code, data_json, updated_at)
+    VALUES (:code, {json_expr('data_json', is_pg)}, {ts_expr('updated_at', is_pg)})
     ON CONFLICT(code) DO UPDATE SET
         data_json=excluded.data_json,
         updated_at=excluded.updated_at"""
-_UPSERT_FINANCIALS_SQL = """INSERT INTO financials (code, period, metric_key, value, unit, source, updated_at)
-    VALUES (:code, :period, :metric_key, :value, :unit, :source, :updated_at)
+
+
+def _upsert_financials_sql(is_pg: bool) -> str:
+    return f"""INSERT INTO financials (code, period, metric_key, value, unit, source, updated_at)
+    VALUES (:code, {date_expr('period', is_pg)}, :metric_key, :value, :unit, :source, {ts_expr('updated_at', is_pg)})
     ON CONFLICT(code, period, metric_key) DO UPDATE SET
         value=excluded.value, unit=excluded.unit,
         source=excluded.source, updated_at=excluded.updated_at"""
@@ -63,16 +70,13 @@ class FundamentalsRepository(Repository):
             return None
         if row is None:
             return None
-        try:
-            return json.loads(row["data_json"])
-        except (json.JSONDecodeError, KeyError, TypeError):
-            return None
+        return json_loads_flexible(row["data_json"])
 
     def upsert_profile(self, code: str, data_json: str, *, now: Optional[str] = None) -> None:
         """写入/更新个股基本信息；失败抛出。"""
         try:
             with self.write() as conn:
-                conn.execute(text(_UPSERT_PROFILE_SQL),
+                conn.execute(text(_upsert_profile_sql(self.is_pg)),
                              {"code": code, "data_json": data_json, "updated_at": now or _now_iso()})
         except Exception as e:
             logger.error("upsert_stock_profile 失败 (%s): %s", code, e)
@@ -88,7 +92,7 @@ class FundamentalsRepository(Repository):
         payload = financials_params(rows, now=now)
         try:
             with self.write() as conn:
-                conn.execute(text(_UPSERT_FINANCIALS_SQL), payload)
+                conn.execute(text(_upsert_financials_sql(self.is_pg)), payload)
         except Exception as e:
             logger.error("upsert_financials 失败: %s", e)
             raise
@@ -113,6 +117,7 @@ class FundamentalsRepository(Repository):
         except Exception as e:
             logger.warning("读取 financials 失败 (%s): %s", code, e)
             return None
+        df = apply_frame_shim(df, is_pg=self.is_pg)
         if df.empty:
             return None
         return df.groupby("metric_key", group_keys=False).head(limit)
