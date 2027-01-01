@@ -11,6 +11,8 @@ entrypoint 最先调用（约 15 秒内完成，失败不阻塞启动）。结�
   E2 ossfs    os.replace 原子性、fcntl.flock 可用性、os.fsync 是否报错、写入后 mtime 可见性
   E3 反例     在持久卷上建 WAL 模式 SQLite，2 写 + 1 读跑 3 秒，统计 locked / IOERR
   E9 预埋     出口 IP ×3、非 443 出网 TCP（8.8.8.8:53、1.1.1.1:80）、下载 1MB 测带宽
+  包版本      requirements.txt 直接依赖 + 数据契约相关传递依赖的**实际安装版本**
+              （QI-DL-006：镜像值由此回报，不再手查构建日志；QI-DL-017 据此钉版）
 
 环境变量（测试钩子）
   QI_PROBE_DIR     覆盖探测基目录（默认 /mnt/workspace）
@@ -23,6 +25,8 @@ from __future__ import annotations
 import concurrent.futures as cf
 import json
 import os
+import platform
+import re
 import shutil
 import socket
 import sqlite3
@@ -43,6 +47,18 @@ DOWNLOAD_BYTES = 1_000_000
 IP_URL = "https://api.ipify.org"
 DOWNLOAD_URL = "https://speed.cloudflare.com/__down?bytes={n}"
 TCP_TARGETS = {"tcp_8.8.8.8:53": ("8.8.8.8", 53), "tcp_1.1.1.1:80": ("1.1.1.1", 80)}
+
+PROBE_VERSION = 2
+# 与数据契约（G7 dtype / Parquet 往返）绑定的传递依赖：不在 requirements.txt 里，但版本漂移会改变
+# read_sql 的 dtype 与 Arrow 往返结果，必须一并回报
+CONTRACT_EXTRA_PACKAGES = ("pyarrow", "scipy", "tzdata")
+# requirements.txt 缺失时的兜底清单（须与 streamlit_app/requirements.txt 的直接依赖一致）
+FALLBACK_REQUIREMENTS = (
+    "streamlit", "pandas", "numpy", "plotly", "akshare", "matplotlib", "openpyxl", "snownlp",
+    "jieba", "requests", "bcrypt", "rdflib", "xgboost", "scikit-learn", "shap", "python-docx",
+    "reportlab",
+)
+_REQ_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
 
 
 def _now_iso() -> str:
@@ -76,6 +92,60 @@ def _cpu_affinity() -> Optional[int]:
         return len(os.sched_getaffinity(0))
     except Exception:
         return None
+
+
+# ============================================================================
+# 包版本（QI-DL-006 / 017）
+# ============================================================================
+
+def requirement_names(path: Optional[Path] = None) -> list:
+    """解析 requirements.txt 的发行包名：去注释 / 版本约束 / extras，名字归一到小写。
+
+    ``path`` 缺省取 ``<app>/requirements.txt``（镜像内 ``/app/requirements.txt``）；
+    文件不存在或为空时返回 ``[]``，由调用方退回 ``FALLBACK_REQUIREMENTS``。
+    """
+    if path is None:
+        path = Path(__file__).resolve().parent.parent / "requirements.txt"
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return []
+    names = []
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or line.startswith(("-e ", "-r ", "--", "git+", "http://", "https://", "-")):
+            continue
+        m = _REQ_NAME_RE.match(line)
+        if m:
+            name = m.group(1).lower()
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def _dist_version(name: str) -> Optional[str]:
+    """读已安装版本：只查发行元数据，**不 import 包**（零副作用、毫秒级）；未安装 → None。"""
+    try:
+        from importlib import metadata
+        return metadata.version(name)
+    except Exception:
+        return None
+
+
+def package_versions(requirements: Optional[Path] = None) -> dict:
+    """requirements.txt 直接依赖 + CONTRACT_EXTRA_PACKAGES 的实际安装版本。
+
+    返回 ``{"requirements": str|None, "packages": {name: version|None}}``；
+    ``requirements`` 是被解析文件的路径（None = 用了兜底清单）。
+    """
+    req_path = requirements if requirements is not None \
+        else Path(__file__).resolve().parent.parent / "requirements.txt"
+    names = requirement_names(req_path)
+    used = str(req_path) if names else None
+    if not names:
+        names = list(FALLBACK_REQUIREMENTS)
+    ordered = list(names) + [n for n in CONTRACT_EXTRA_PACKAGES if n not in names]
+    return {"requirements": used, "packages": {n: _dist_version(n) for n in ordered}}
 
 
 def resolve_base() -> Optional[Path]:
@@ -383,11 +453,16 @@ def main(argv=None) -> int:
     t0 = time.monotonic()
     base = resolve_base()
     result = {
-        "probe_version": 1,
+        "probe_version": PROBE_VERSION,
         "started_at": _now_iso(),
         "hostname": socket.gethostname(),
         "pid": os.getpid(),
         "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "sqlite_version": sqlite3.sqlite_version,
+        # 包版本无论持久卷是否存在都回报：首次重建的容器日志就是 QI-DL-006 的取数口
+        "env": package_versions(),
         "base": str(base) if base else None,
     }
     try:
