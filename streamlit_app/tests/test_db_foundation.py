@@ -370,6 +370,7 @@ def test_entrypoint_supervises_sigterm_final_snapshot():
     assert "trap '_on_stop_signal SIGTERM' TERM" in src
     assert "trap '_on_stop_signal SIGINT' INT" in src
     assert '--final-snapshot --reason "$_sig"' in src
+    assert "[entrypoint] 信号监督就绪 pid=$$" in src
     assert 'wait "$APP_PID"' in src
     assert "\r" not in src  # 必须 LF（镜像内 sed 兜底之外，源文件本身不应含 CR）
 

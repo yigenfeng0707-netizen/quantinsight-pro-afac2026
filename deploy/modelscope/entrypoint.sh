@@ -55,6 +55,7 @@ _on_stop_signal() {
 }
 trap '_on_stop_signal SIGTERM' TERM
 trap '_on_stop_signal SIGINT' INT
+echo "[entrypoint] 信号监督就绪 pid=$$ streamlit_pid=$APP_PID（TERM/INT → prepare_db.py --final-snapshot --reason sigterm）"
 
 wait "$APP_PID"
 APP_RC=$?
