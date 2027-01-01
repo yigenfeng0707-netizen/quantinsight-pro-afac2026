@@ -534,7 +534,6 @@ def test_migrated_call_sites_use_read_only_connections():
     for rel, needle in [
         ("features/dashboard_v2.py", "with db.connection(read_only=True) as conn:"),
         ("features/semantic_browser.py", "with db.connection(read_only=True) as conn:"),
-        ("refresh_data.py", "with db.connection(read_only=True) as conn:"),
         ("_backfill_zz500_em.py", "with db.connection(read_only=True) as conn:"),
         ("ai/data_grounder.py", "with self.qi_db.connection(read_only=True) as conn:"),
         ("features/parquet_cache.py", "open_conn(read_only=True, stmt_budget_ms=stmt_budget_ms)"),
@@ -542,6 +541,9 @@ def test_migrated_call_sites_use_read_only_connections():
     ]:
         src = (APP_DIR / rel).read_text(encoding="utf-8")
         assert needle in src, rel
+    # refresh_data.py 回填兜底进一步升级为仓库层（QI-DL-035，跨后端；不再直接持有 SQLite 连接）
+    rsrc = (APP_DIR / "refresh_data.py").read_text(encoding="utf-8")
+    assert "db.get_stock_spot()" in rsrc and "with db.connection(" not in rsrc
 
 
 def test_data_grounder_reads_work_through_connection(qi_db, monkeypatch):

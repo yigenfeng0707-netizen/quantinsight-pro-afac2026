@@ -233,3 +233,48 @@ def test_market_data_writes_and_date_shim_on_pg(repos):
     # 6) get_history_stats 的 last_updated（data_meta timestamptz）为 str
     stats = mkt.get_history_stats()
     assert stats["stock_count"] > 0 and stats["last_updated"] is None or isinstance(stats["last_updated"], str)
+
+
+def test_full_replace_atomic_rollback_and_meta_counts_on_pg(repos, monkeypatch):
+    """QI-DL-035 全替换事务化收口在真实 PG 上的验证（追加在文件末尾，不影响前序契约测试）：
+    - meta 更新在 INSERT 之后失败时，DELETE + INSERT 与旧 meta 一并回滚（qi_app 角色 + 真实事务）
+    - sector_flow / concept_board 分区替换的 date CAST 与表级 COUNT(*) meta 在 PG date 列上成立
+    - market_breadth / macro_snapshot 跨日累积 meta = COUNT(*)
+    """
+    mkt = repos["mkt"]
+    base_spot = pd.DataFrame({"代码": ["600519", "000001"], "名称": ["贵州茅台", "平安银行"], "最新价": [1700.0, 10.0]})
+    assert mkt.upsert_stock_spot(base_spot, source="eastmoney") == 2
+    with mkt.read() as conn:
+        meta_before = tuple(conn.execute(text("SELECT row_count, source FROM data_meta WHERE table_name='stock_spot'")).one())
+
+    def _boom(*a, **k):
+        raise RuntimeError("injected meta failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mkt, "_meta", _boom)
+        with pytest.raises(RuntimeError, match="injected meta failure"):
+            mkt.upsert_stock_spot(base_spot.iloc[[0]], source="should_rollback")
+    spot_after = mkt.get_stock_spot()
+    assert sorted(spot_after["code"].tolist()) == ["000001", "600519"]
+    with mkt.read() as conn:
+        assert tuple(conn.execute(text("SELECT row_count, source FROM data_meta WHERE table_name='stock_spot'")).one()) == meta_before
+
+    mkt.upsert_sector_flow(pd.DataFrame({"板块名称": ["白酒PG"], "净流入": [1.0]}), today="2099-09-11")
+    mkt.upsert_sector_flow(pd.DataFrame({"板块名称": ["银行PG"], "净流入": [2.0]}), today="2099-09-12")
+    mkt.upsert_concept_board(pd.DataFrame({"板块名称": ["AI-PG"], "净流入": [1.0]}), source="em", today="2099-09-11")
+    mkt.upsert_concept_board(pd.DataFrame({"板块名称": ["算力PG"], "净流入": [2.0]}), source="em", today="2099-09-12")
+    with mkt.read() as conn:
+        for tbl in ("sector_flow", "concept_board"):
+            cnt = int(conn.execute(text(f"SELECT COUNT(*) FROM {tbl}")).scalar())
+            mr = conn.execute(text("SELECT row_count FROM data_meta WHERE table_name=:t"), {"t": tbl}).one()
+            assert int(mr[0]) == cnt
+
+    mkt.upsert_market_breadth({"up": 11, "down": 3}, today="2099-08-11")
+    mkt.upsert_market_breadth({"up": 12, "down": 4}, today="2099-08-12")
+    mkt.upsert_macro_snapshot({"cpi": 0.1}, today="2099-08-11")
+    mkt.upsert_macro_snapshot({"cpi": 0.2}, today="2099-08-12")
+    with mkt.read() as conn:
+        for tbl in ("market_breadth", "macro_snapshot"):
+            cnt = int(conn.execute(text(f"SELECT COUNT(*) FROM {tbl}")).scalar())
+            mr = conn.execute(text("SELECT row_count FROM data_meta WHERE table_name=:t"), {"t": tbl}).one()
+            assert cnt >= 2 and int(mr[0]) == cnt

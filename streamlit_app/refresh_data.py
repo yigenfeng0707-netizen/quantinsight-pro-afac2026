@@ -142,11 +142,11 @@ def refresh_all(full: bool = False) -> bool:
 
 
 def _ensure_stock_spot_from_history(results: dict) -> None:
-    """实时行情 API 失败或清洗后无数据时，用 stock_history 最新 K 线回填 stock_spot"""
+    """实时行情 API 失败或清洗后无数据时，用 stock_history 最新 K 线回填 stock_spot（只走仓库层，跨后端）"""
     db = QIDataDB()
     try:
-        with db.connection(read_only=True) as conn:
-            count = conn.execute("SELECT COUNT(*) FROM stock_spot").fetchone()[0]
+        cur = db.get_stock_spot()
+        count = 0 if cur is None else len(cur)
     except Exception:
         count = 0
     if count > 0:
@@ -159,8 +159,8 @@ def _ensure_stock_spot_from_history(results: dict) -> None:
         return
 
     db.upsert_stock_spot_rows(spot, source="history_latest")
-    with db.connection(read_only=True) as conn:
-        count = conn.execute("SELECT COUNT(*) FROM stock_spot").fetchone()[0]
+    after = db.get_stock_spot()
+    count = 0 if after is None else len(after)
     if count > 0:
         results["stock_spot"] = True
         print(f"  ✅ stock_spot (history 回填): {count} rows")
