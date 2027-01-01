@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import uuid
 from datetime import datetime
 
@@ -132,6 +133,63 @@ def test_runtime_document_store_pg_upsert_version_and_feature_roundtrip(monkeypa
     finally:
         with _admin_conn() as conn:
             conn.execute("DELETE FROM app_state.documents WHERE namespace IN (%s, %s)", (ns, ns_feat))
+
+
+def test_runtime_document_store_cross_instance_concurrent_merge_on_real_pg():
+    """QI-DL-035 尾项：两个独立 PgDocumentStore 实例（各自基点）先后/并发写同一文档 →
+    FOR UPDATE 行锁串行化 + 三向实体合并，不出现「整文档后写覆盖前写」的跨实例丢更新。"""
+    from db.runtime_state import PgDocumentStore
+
+    st = DBSettings(backend=BACKEND_POSTGRES, pg_dsn=PG_DSN)
+    base_ns = "it_merge_" + uuid.uuid4().hex[:8]
+    ns_seq, ns_conc = base_ns, base_ns + "_c"
+    try:
+        # ---- 场景 1：两个实例都 load 到空基线后各自追加，后写者在最新库内版本上合并 ----
+        # 测试用独立 namespace（不占用 alert_system/trade_simulator 等真实 ns），显式指定实体键
+        s1 = PgDocumentStore(ns_seq, "orders", settings=st, key_field="order_id")
+        s2 = PgDocumentStore(ns_seq, "orders", settings=st, key_field="order_id")
+        assert s1.key_field == "order_id" and s2.key_field == "order_id"
+        assert s1.load() == [] and s2.load() == []
+        s1.save([{"order_id": "o1", "qty": 100}])
+        s2.save([{"order_id": "o2", "qty": 200}])          # 基线为空但库内已有 o1 → 合并且保留
+        merged = PgDocumentStore(ns_seq, "orders", settings=st, key_field="order_id").load()
+        assert {o["order_id"] for o in merged} == {"o1", "o2"}
+        with _admin_conn() as conn:
+            ver = conn.execute("SELECT version FROM app_state.documents "
+                               "WHERE namespace=%s AND doc_id='orders'", (ns_seq,)).fetchone()[0]
+        assert int(ver) == 2
+
+        # ---- 场景 2：两线程真并发（每次写前 load 最新基点再追加一条），全部 10 条实体都要在 ----
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def _worker(wid: int):
+            try:
+                store = PgDocumentStore(ns_conc, "orders", settings=st, key_field="order_id")
+                store.load()
+                barrier.wait(timeout=10)
+                for i in range(5):
+                    cur = store.load()
+                    store.save(list(cur) + [{"order_id": f"w{wid}_{i}", "qty": i}])
+            except Exception as exc:                      # pragma: no cover - 失败时汇总
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(w,)) for w in (1, 2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        assert not errors
+        final = PgDocumentStore(ns_conc, "orders", settings=st, key_field="order_id").load()
+        assert {o["order_id"] for o in final} == {f"w{w}_{i}" for w in (1, 2) for i in range(5)}
+        with _admin_conn() as conn:
+            ver2 = conn.execute("SELECT version FROM app_state.documents "
+                                "WHERE namespace=%s AND doc_id='orders'", (ns_conc,)).fetchone()[0]
+        assert int(ver2) == 10                            # 10 次合并写各自 +1，无覆盖丢失
+    finally:
+        with _admin_conn() as conn:
+            conn.execute("DELETE FROM app_state.documents WHERE namespace IN (%s, %s)",
+                         (ns_seq, ns_conc))
 
 
 def test_runtime_documents_qi_app_crud_and_dataagent_no_access():
