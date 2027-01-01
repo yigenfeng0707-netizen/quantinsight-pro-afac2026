@@ -145,13 +145,14 @@ def test_runtime_document_store_cross_instance_concurrent_merge_on_real_pg():
     ns_seq, ns_conc = base_ns, base_ns + "_c"
     try:
         # ---- 场景 1：两个实例都 load 到空基线后各自追加，后写者在最新库内版本上合并 ----
-        s1 = PgDocumentStore(ns_seq, "orders", settings=st)
-        s2 = PgDocumentStore(ns_seq, "orders", settings=st)
+        # 测试用独立 namespace（不占用 alert_system/trade_simulator 等真实 ns），显式指定实体键
+        s1 = PgDocumentStore(ns_seq, "orders", settings=st, key_field="order_id")
+        s2 = PgDocumentStore(ns_seq, "orders", settings=st, key_field="order_id")
         assert s1.key_field == "order_id" and s2.key_field == "order_id"
         assert s1.load() == [] and s2.load() == []
         s1.save([{"order_id": "o1", "qty": 100}])
         s2.save([{"order_id": "o2", "qty": 200}])          # 基线为空但库内已有 o1 → 合并且保留
-        merged = PgDocumentStore(ns_seq, "orders", settings=st).load()
+        merged = PgDocumentStore(ns_seq, "orders", settings=st, key_field="order_id").load()
         assert {o["order_id"] for o in merged} == {"o1", "o2"}
         with _admin_conn() as conn:
             ver = conn.execute("SELECT version FROM app_state.documents "
@@ -164,7 +165,7 @@ def test_runtime_document_store_cross_instance_concurrent_merge_on_real_pg():
 
         def _worker(wid: int):
             try:
-                store = PgDocumentStore(ns_conc, "orders", settings=st)
+                store = PgDocumentStore(ns_conc, "orders", settings=st, key_field="order_id")
                 store.load()
                 barrier.wait(timeout=10)
                 for i in range(5):
@@ -179,7 +180,7 @@ def test_runtime_document_store_cross_instance_concurrent_merge_on_real_pg():
         for t in threads:
             t.join(30)
         assert not errors
-        final = PgDocumentStore(ns_conc, "orders", settings=st).load()
+        final = PgDocumentStore(ns_conc, "orders", settings=st, key_field="order_id").load()
         assert {o["order_id"] for o in final} == {f"w{w}_{i}" for w in (1, 2) for i in range(5)}
         with _admin_conn() as conn:
             ver2 = conn.execute("SELECT version FROM app_state.documents "
