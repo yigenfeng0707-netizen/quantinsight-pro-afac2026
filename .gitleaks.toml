@@ -1,0 +1,20 @@
+title = "QuantInsight Pro gitleaks config (QI-DL-042)"
+
+[extend]
+useDefault = true
+
+# 仅对"确认为合成/示例值"的路径或规则做最小豁免；严禁整体放行 tests/ 或文档目录，
+# 以免真实密钥被误提交时漏报。新增豁免必须逐条写明原因。
+[allowlist]
+description = "Known synthetic fixtures only (reviewed)"
+regexes = [
+  # 测试/文档里显式标注的占位示例（非真实凭据）
+  '''(?:EXAMPLE|example|dummy|fake|placeholder)[_-]?(?:key|token|secret|password)''',
+]
+paths = [
+  # 构建/依赖/缓存产物，非源码（CI 全新 checkout 一般不存在，本地保险）
+  '''(^|/)node_modules/''',
+  '''(^|/)\.venv/''',
+  '''(^|/)__pycache__/''',
+  '''(^|/)demo_video/''',
+]

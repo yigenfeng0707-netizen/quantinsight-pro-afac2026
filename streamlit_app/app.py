@@ -680,6 +680,12 @@ def get_llm_config():
         config['api_key'] = os.environ['STEPFUN_API_KEY']
         config['model'] = os.environ.get('STEPFUN_MODEL', 'step-3.7-flash')
         config['base_url'] = os.environ.get('STEPFUN_BASE_URL', 'https://api.stepfun.com/v1/chat/completions')
+    elif os.environ.get('LONGCAT_API_KEY'):
+        # QI-DL-042：Studio Secrets 以环境变量注入（不再写 .streamlit/secrets.toml 进公开仓库）
+        config['provider'] = 'longcat'
+        config['api_key'] = os.environ['LONGCAT_API_KEY']
+        config['model'] = os.environ.get('LONGCAT_MODEL', 'LongCat-2.5')
+        config['base_url'] = os.environ.get('LONGCAT_BASE_URL', 'https://api.longcat.chat/openai/v1/chat/completions')
     elif os.environ.get('DEEPSEEK_API_KEY'):
         config['provider'] = 'deepseek'
         config['api_key'] = os.environ['DEEPSEEK_API_KEY']
