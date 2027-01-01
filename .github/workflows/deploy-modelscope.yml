@@ -5,6 +5,7 @@
 # 所需配置（GitHub → Settings）：
 #   Secrets: MODELSCOPE_API_KEY   = 魔搭访问令牌（m_session_id, ms- 开头, 用于 OpenAPI Bearer）
 #            MODELSCOPE_GIT_TOKEN = 魔搭 git 令牌（用于 oauth2 推送鉴权）
+#            LLM_API_KEY / LONGCAT_API_KEY = LLM 凭据（QI-DL-042：经 /secrets 写入 Studio Secrets，容器内为环境变量，不进魔搭公开仓库）
 #   Variables: MS_OWNER = gsym236998, MS_REPO_NAME = quantinsight-pro
 
 name: Deploy to ModelScope Studio
@@ -82,24 +83,11 @@ jobs:
           # 财报引导脚本（容器启动后台拉取 financials）
           mkdir -p studio/scripts
           cp scripts/build_financials.py studio/scripts/
-          # LLM 凭据：从 GitHub Secret 现场生成
-          # 权衡说明：魔搭创空间靠 git push 构建，key 必须在 payload 内才能生效；
-          # 魔搭仓库公开 → key 可见。已与项目负责人确认接受该风险（LongCat 免费额度，可随时轮换）。
-          mkdir -p studio/.streamlit
-          # 确保不被继承的 .gitignore 规则排除（streamlit_app/.gitignore 可能含 secrets.toml）
-          rm -f studio/.streamlit/.gitignore studio/.streamlit/secrets.toml.gitignore 2>/dev/null || true
-          # 优先使用云知声 API（LLM_API_KEY），回退到 LongCat
-          if [ -n "${{ secrets.LLM_API_KEY }}" ]; then
-            printf 'LONGCAT_API_KEY = "%s"\nLONGCAT_MODEL = "GLM-5.3-Flash"\nLONGCAT_BASE_URL = "https://developer.amd.com.cn/radeon/api/v1/chat/completions"\n' \
-              "${{ secrets.LLM_API_KEY }}" > studio/.streamlit/secrets.toml
-            echo "secrets.toml OK (云知声 API glm-5.3 已注入)"
-          elif [ -n "${{ secrets.LONGCAT_API_KEY }}" ]; then
-            printf 'LONGCAT_API_KEY = "%s"\nLONGCAT_MODEL = "LongCat-2.5"\nLONGCAT_BASE_URL = "https://api.longcat.chat/openai/v1/chat/completions"\n' \
-              "${{ secrets.LONGCAT_API_KEY }}" > studio/.streamlit/secrets.toml
-            echo "secrets.toml OK (LongCat API 已注入)"
-          else
-            echo "::warning::LLM_API_KEY / LONGCAT_API_KEY 均未配置，AI 问答将为 Mock 模式"
-          fi
+          # LLM 凭据（QI-DL-042）：不再写入 payload/.streamlit/secrets.toml（魔搭仓库公开 → 密钥会进入公开 git 历史）；
+          # 改由下方 "Sync Studio secrets" 步骤经 OpenAPI 写入 Studio Secrets，容器启动时以环境变量注入
+          # （2027-01-01 实证 QI_SECRET_PROBE=true；GET /secrets 只返回 key/description、不返回值）。
+          # 若两个 GitHub Secret 都没配，下方 Sync 步骤会告警并跳过（AI 问答为 Mock 模式）。
+          true
           echo '--- 检查 qi_data_db.gz ---'
           ls -lh studio/data/qi_data_db.gz 2>/dev/null || echo 'WARNING: qi_data_db.gz not found!'
           if [ -f studio/data/qi_data_db.gz ]; then
@@ -207,6 +195,67 @@ jobs:
             fi
           done < <(desired)
           echo "variables synced (changed=$changed)"
+
+      # Studio 密钥即代码（QI-DL-042）：LLM key 从 GitHub Secret 经 OpenAPI 写入 Studio Secrets，
+      # 容器启动时以环境变量注入（LONGCAT_API_KEY / LONGCAT_MODEL / LONGCAT_BASE_URL，供 app.py get_llm_config
+      # 的 env 回退分支读取）；不再经 payload/secrets.toml 进入公开魔搭仓库。
+      # 注意：GET /secrets 只返回 key/description，不返回值 → 无法比对，每次部署幂等重写（PUT）。
+      - name: Sync Studio secrets
+        env:
+          MS_TOKEN: ${{ secrets.MODELSCOPE_API_KEY }}
+          MS_OWNER: ${{ vars.MS_OWNER }}
+          MS_REPO: ${{ vars.MS_REPO_NAME }}
+          GH_LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          GH_LONGCAT_API_KEY: ${{ secrets.LONGCAT_API_KEY }}
+        run: |
+          set -e
+          base="https://modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO/secrets"
+          auth="Authorization: Bearer $MS_TOKEN"
+          ua="Mozilla/5.0"
+          # 优先使用云知声 API（LLM_API_KEY），回退到 LongCat（与历史 secrets.toml 口径完全一致）
+          if [ -n "${GH_LLM_API_KEY:-}" ]; then
+            api_key="$GH_LLM_API_KEY"
+            model="GLM-5.3-Flash"
+            base_url="https://developer.amd.com.cn/radeon/api/v1/chat/completions"
+            src="GitHub secret LLM_API_KEY"
+          elif [ -n "${GH_LONGCAT_API_KEY:-}" ]; then
+            api_key="$GH_LONGCAT_API_KEY"
+            model="LongCat-2.5"
+            base_url="https://api.longcat.chat/openai/v1/chat/completions"
+            src="GitHub secret LONGCAT_API_KEY"
+          else
+            echo "::warning::LLM_API_KEY / LONGCAT_API_KEY 均未配置，跳过 Studio secrets 同步（AI 问答将为 Mock 模式）"
+            exit 0
+          fi
+          current=$(curl -s -H "$auth" -A "$ua" "$base")
+          if ! echo "$current" | jq -e '.success == true' >/dev/null 2>&1; then
+            echo "GET secrets failed: ${current:0:300}"; exit 1
+          fi
+          echo "$current" | jq -r '.data.secrets[]? | "existing secret: \(.key)"'
+          put_secret() {
+            key="$1"; val="$2"; desc="$3"
+            payload=$(jq -nc --arg k "$key" --arg v "$val" --arg d "$desc" '{key:$k,value:$v,description:$d}')
+            exists=$(echo "$current" | jq -r --arg k "$key" '[.data.secrets[]? | select(.key==$k)] | length')
+            if [ "$exists" != "0" ]; then
+              code=$(curl -s -o /tmp/sec.json -w "%{http_code}" -X PUT "$base" -H "$auth" -A "$ua" \
+                -H "Content-Type: application/json" -d "$payload")
+              [ "$code" = "200" ] || [ "$code" = "201" ] || { echo "PUT $key -> HTTP $code: $(cat /tmp/sec.json)"; exit 1; }
+              echo "updated secret $key"
+            else
+              code=$(curl -s -o /tmp/sec.json -w "%{http_code}" -X POST "$base" -H "$auth" -A "$ua" \
+                -H "Content-Type: application/json" -d "$payload")
+              if [ "$code" = "409" ]; then   # 已存在（列表快照过期）：退回 PUT
+                code=$(curl -s -o /tmp/sec.json -w "%{http_code}" -X PUT "$base" -H "$auth" -A "$ua" \
+                  -H "Content-Type: application/json" -d "$payload")
+              fi
+              [ "$code" = "200" ] || [ "$code" = "201" ] || { echo "POST $key -> HTTP $code: $(cat /tmp/sec.json)"; exit 1; }
+              echo "added secret $key"
+            fi
+          }
+          put_secret "LONGCAT_API_KEY" "$api_key" "LLM API key (env-injected, QI-DL-042, source=$src)"
+          put_secret "LONGCAT_MODEL" "$model" "LLM model (env-injected, QI-DL-042)"
+          put_secret "LONGCAT_BASE_URL" "$base_url" "LLM base_url (env-injected, QI-DL-042)"
+          echo "Studio secrets synced from $src (values not printed)"
 
       - name: Trigger deploy (push alone does NOT rebuild)
         env:
