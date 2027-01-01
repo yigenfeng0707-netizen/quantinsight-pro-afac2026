@@ -1,0 +1,121 @@
+# 数据库门禁（QI-DL-031 后半项）：在 GitHub Actions 的 PostgreSQL 17 service container 上持续验证
+# deploy/pg 的 SQLite → PG 迁移工件（01 建库 → 02 迁移 → 03 PG 侧校验 → 04 逐行逐位对账 → 05 权限/护栏自检）。
+# 入口与本地完全相同：deploy/pg/ci_run.sh；任一步非零退出、或 04/05 缺少 "RESULT: PASS" 行 → 本 job 失败。
+# 触发：deploy/pg/**、两个源库或本文件变化的 push / PR（main）；亦可手动触发。
+
+name: DB Gates
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/pg/**'
+      - 'streamlit_app/data/qi_data.db'
+      - 'streamlit_app/data/users.db'
+      - '.github/workflows/db-gates.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'deploy/pg/**'
+      - 'streamlit_app/data/qi_data.db'
+      - 'streamlit_app/data/users.db'
+      - '.github/workflows/db-gates.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pg-migration:
+    # 仓库守卫：仅源仓库执行（fork 的 PR 触发时跑各自副本，互不干扰）
+    if: github.repository == 'yigenfeng0707-netizen/quantinsight-pro-afac2026'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: qi                      # 01/02/03 脚本默认连接的库
+          # 一次性 CI 占位口令：只存在于本次 job 的 service container 内，job 结束即销毁；
+          # 不是 secret，与任何真实环境（本地 / RDS）无关，请勿复用。
+          POSTGRES_PASSWORD: ci_ephemeral_pg_admin_pw
+          TZ: Asia/Shanghai                   # 容器 OS 时区
+          PGTZ: Asia/Shanghai                 # libpq/psql 默认会话时区（库级 timezone 由 01_schema.sql 再设一次）
+        ports:
+          - 5432:5432                          # 宿主侧 02/04/05 经 127.0.0.1:5432 连接
+        # 健康检查走 TCP：初始化阶段的临时服务器只监听 unix socket，避免健康检查提前通过
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d qi"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+
+    # 口令为固定的一次性 CI 占位值（非 secret，不含 URI 保留字符）；QI_PG_PORT 默认即 5432，此处显式写出
+    env:
+      QI_PG_PORT: '5432'
+      QI_PG_ADMIN_PW: ci_ephemeral_pg_admin_pw
+      QI_APP_PW: ci_ephemeral_qi_app_pw
+      QI_ETL_PW: ci_ephemeral_qi_etl_pw
+      QI_RO_PW: ci_ephemeral_qi_ro_pw
+      SRC_DIR: ${{ github.workspace }}/streamlit_app/data
+      PY: python
+
+    steps:
+      - uses: actions/checkout@v4            # 两个源库为普通 git 文件（非 LFS），无需 lfs: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install --no-cache-dir "psycopg[binary]" psycopg_pool numpy pandas sqlalchemy tzdata
+
+      - name: Show PostgreSQL version
+        # job 上下文只在步骤级可用；job.services.postgres.id = service container 的 docker 容器 ID
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$PG_CONTAINER" psql -U postgres -d qi -Atc "select version(), current_setting('TimeZone')"
+
+      - name: Run migration gates (01→05 via deploy/pg/ci_run.sh)
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: bash deploy/pg/ci_run.sh
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-gates-logs
+          path: ${{ runner.temp }}/qi-pg-gates-logs
+          if-no-files-found: warn
+
+      - name: Summary (step timings + RESULT lines)
+        if: always()
+        run: |
+          python - <<'EOF'
+          import os, pathlib
+          log = pathlib.Path(os.environ["RUNNER_TEMP"]) / "qi-pg-gates-logs"
+          out = ["## DB Gates — PostgreSQL 17 service container 上的迁移门禁", ""]
+          t = log / "timings.tsv"
+          if t.exists():
+              out += ["| 步骤 | 名称 | 状态 | 耗时 (s) |", "|---|---|---|---|"]
+              for line in t.read_text(encoding="utf-8").splitlines():
+                  p = line.split("\t")
+                  if len(p) == 4 and p[0] != "step":     # step / status / name / seconds
+                      out.append(f"| {p[0]} | {p[2]} | {p[1]} | {p[3]} |")
+          else:
+              out.append("_未生成 timings.tsv：依赖安装或更早的步骤已失败_")
+          out.append("")
+          for name in ("04_reconcile.log", "05_guard_selfcheck.log"):
+              p = log / name
+              if p.exists():
+                  res = [l for l in p.read_text(encoding="utf-8", errors="replace").splitlines()
+                         if l.startswith("RESULT:")]
+                  out += [f"**{name}**", "", *(res or ["RESULT 行缺失"]), ""]
+          pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(out) + "\n", encoding="utf-8")
+          print("\n".join(out))
+          EOF

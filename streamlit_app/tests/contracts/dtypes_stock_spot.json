@@ -1,0 +1,59 @@
+{
+  "table": "stock_spot",
+  "columns": [
+    "code",
+    "name",
+    "latest_price",
+    "change_pct",
+    "pe_ttm",
+    "pb",
+    "total_mv",
+    "turnover_rate",
+    "amount",
+    "change_pct_60d",
+    "updated_at"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 0,
+  "pandas": {
+    "2.3": {
+      "code": "object",
+      "name": "object",
+      "latest_price": "object",
+      "change_pct": "object",
+      "pe_ttm": "object",
+      "pb": "object",
+      "total_mv": "object",
+      "turnover_rate": "object",
+      "amount": "object",
+      "change_pct_60d": "object",
+      "updated_at": "object"
+    },
+    "3.0": {
+      "code": "object",
+      "name": "object",
+      "latest_price": "object",
+      "change_pct": "object",
+      "pe_ttm": "object",
+      "pb": "object",
+      "total_mv": "object",
+      "turnover_rate": "object",
+      "amount": "object",
+      "change_pct_60d": "object",
+      "updated_at": "object"
+    },
+    "3.1": {
+      "code": "object",
+      "name": "object",
+      "latest_price": "object",
+      "change_pct": "object",
+      "pe_ttm": "object",
+      "pb": "object",
+      "total_mv": "object",
+      "turnover_rate": "object",
+      "amount": "object",
+      "change_pct_60d": "object",
+      "updated_at": "object"
+    }
+  }
+}

@@ -15,7 +15,8 @@ import logging
 from typing import Optional
 
 import numpy as np
-import pandas as pd
+
+from features.parquet_cache import get_stock_history_df
 
 logger = logging.getLogger(__name__)
 
@@ -27,10 +28,11 @@ def evaluate_predictions(db, horizon: int = 20,
     if preds is None or len(preds) < min_pred:
         return None
 
-    conn = db._get_conn()
-    hist = pd.read_sql(
-        "SELECT code, date, close FROM stock_history WHERE close IS NOT NULL "
-        "ORDER BY code, date", conn)
+    # QI-DL-023：全表走 Parquet 缓存（缺失/过期自动回退 SQLite），再按原 SQL 做
+    # `WHERE close IS NOT NULL` 过滤与列投影，结果与改造前 read_sql 完全一致
+    hist = get_stock_history_df(db)
+    hist = hist.loc[hist["close"].notna(), ["code", "date", "close"]] \
+        .reset_index(drop=True)
 
     # 实现收益：asof_date 后第 horizon 个交易日 close / 当前 close - 1（逐码）
     h = hist.groupby("code", sort=False)

@@ -191,11 +191,11 @@ def _render_governance_tab() -> None:
     rows = []
     try:
         import datetime as _dt
-        conn = db._get_conn()
-        metas = conn.execute(
-            "SELECT table_name, last_updated, row_count FROM data_meta").fetchall()
-        fin = conn.execute(
-            "SELECT COUNT(*), MAX(updated_at) FROM financials").fetchone()
+        with db.connection(read_only=True) as conn:
+            metas = conn.execute(
+                "SELECT table_name, last_updated, row_count FROM data_meta").fetchall()
+            fin = conn.execute(
+                "SELECT COUNT(*), MAX(updated_at) FROM financials").fetchone()
         metas.append(("financials", fin[1], fin[0]))
         for t, last, n in metas:
             try:

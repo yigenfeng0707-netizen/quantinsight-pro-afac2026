@@ -104,10 +104,8 @@ def generate_offline_data(report_type: str, target: str = '') -> Dict:
     # V3.15: 尝试从 SQLite 加载真实数据
     real_data_source = None
     try:
-        import sys
-        for p in ['/opt/quantinsight/streamlit_app', '/opt/quantinsight']:
-            if p not in sys.path:
-                sys.path.insert(0, p)
+        # QI-DL-020：原向 sys.path 注入 /opt/quantinsight ECS 路径的逻辑随阿里云 ECS 退役删除；
+        # 运行时 app.py 所在目录由 Streamlit 加入 sys.path（魔搭创空间 cwd=/app），features 包可直接导入。
         from features.sqlite_data_layer import QIDataDB
         _qi_db = QIDataDB()
         df_spot = _qi_db.get_stock_spot()

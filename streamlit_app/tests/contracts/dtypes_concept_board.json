@@ -1,0 +1,39 @@
+{
+  "table": "concept_board",
+  "columns": [
+    "id",
+    "date",
+    "board_name",
+    "change_pct",
+    "net_flow",
+    "lead_stock"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 10,
+  "pandas": {
+    "2.3": {
+      "id": "int64",
+      "date": "object",
+      "board_name": "object",
+      "change_pct": "float64",
+      "net_flow": "float64",
+      "lead_stock": "object"
+    },
+    "3.0": {
+      "id": "int64",
+      "date": "str",
+      "board_name": "str",
+      "change_pct": "float64",
+      "net_flow": "float64",
+      "lead_stock": "str"
+    },
+    "3.1": {
+      "id": "int64",
+      "date": "str",
+      "board_name": "str",
+      "change_pct": "float64",
+      "net_flow": "float64",
+      "lead_stock": "str"
+    }
+  }
+}

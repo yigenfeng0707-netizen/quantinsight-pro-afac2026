@@ -15,17 +15,26 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     -i https://pypi.tuna.tsinghua.edu.cn/simple
 
-# 应用代码 + 数据库（qi_data.db 已随仓库携带）
+# 应用代码 + 数据库（qi_data_db.gz 随仓库携带，启动时由 entrypoint.sh 解压）
 COPY . .
+
+# entrypoint.sh 兜底去除 CR（防止 Windows CRLF 检出让 bash 报 $'\r' 错误）
+RUN sed -i 's/\r$//' /app/entrypoint.sh
 
 # 财报引导开关：app 启动线程检测到该 ENV 时后台拉取 financials（幂等，失败静默）
 ENV QI_FIN_BOOTSTRAP=1
+# 持久化快照（QI-DL-012）默认关闭（QI_PERSIST 未设 = none，与此前行为一致）；
+# 探针实证 /mnt/workspace 可用后再由平台环境变量开启 QI_PERSIST=snapshot。
 
 EXPOSE 7860
 
+# 健康探测（QI-DL-041 前半，随 Phase 0 先行）：探 Streamlit 自带的 /_stcore/health（由 Tornado 服务器直接
+# 应答 "ok"，不经过 app 脚本，不受会话 rerun / 慢查询影响）。首页 "/" 要跑完整脚本渲染，慢且会触发一次
+# 无会话执行。start-period 90s 覆盖 entrypoint 的 探针(~15s) + qi_data_db.gz 解压 + 首次 import。
 HEALTHCHECK --interval=30s --timeout=10s --start-period=90s --retries=3 \
-    CMD curl -sf http://localhost:7860/ || exit 1
+    CMD curl -sf http://localhost:7860/_stcore/health || exit 1
 
-# 启动：财报引导已改为 Dockerfile 构建期不做、运行期由 streamlit 首屏按需触发
-# （回滚到最简 CMD：sh -c 后台子 shell 在部分平台构建器上会导致失败）
-CMD ["streamlit", "run", "app.py", "--server.port=7860", "--server.address=0.0.0.0", "--server.headless=true"]
+# 启动顺序（QI-DL-011 A12）：环境探针 → 数据库准备（解压 qi_data_db.gz / 快照还原）→ exec streamlit
+# 显式用 bash 调用，不依赖文件可执行位（git 检出模式可能是 644）。
+# 保持 exec 形式：不要改成 sh -c 后台子 shell（部分平台构建器会失败）。
+CMD ["bash", "/app/entrypoint.sh"]

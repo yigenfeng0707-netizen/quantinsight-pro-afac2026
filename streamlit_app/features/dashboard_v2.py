@@ -29,8 +29,9 @@ def _cached_data_date() -> Optional[str]:
     """
     try:
         from features.sqlite_data_layer import QIDataDB
+        from db.timeutil import normalize_ts
         db = QIDataDB()
-        with db._get_conn() as conn:
+        with db.connection(read_only=True) as conn:
             # 行情类表的落库时间最能代表"市场数据新到哪天"；
             # 静态演示表（concept_board 等）刷新时间不代表行情新鲜度。
             row = conn.execute(
@@ -44,8 +45,8 @@ def _cached_data_date() -> Optional[str]:
                 ).fetchone()
         if row and row[0]:
             ts = str(row[0])
-            # 兼容 'YYYY-MM-DDTHH:MM:SS' 与 'YYYY-MM-DD HH:MM:SS'
-            return ts.replace('T', ' ') if 'T' in ts else ts
+            # 兼容 'YYYY-MM-DDTHH:MM:SS' / 带微秒 与 'YYYY-MM-DD HH:MM:SS'（A1：db.timeutil）
+            return normalize_ts(ts) or ts
     except Exception:
         pass
     return None

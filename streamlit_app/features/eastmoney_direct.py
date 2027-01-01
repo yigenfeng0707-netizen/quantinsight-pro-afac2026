@@ -582,6 +582,33 @@ def _safe_float(val) -> Optional[float]:
 # 批量刷新: 写入 SQLite
 # ============================================================================
 
+def _select_db_for_refresh(db_path: Optional[str] = None):
+    """选择本次刷新用的 QIDataDB 实例（A5）。
+
+    - 单例尚不存在且指定了 db_path → 以该路径创建单例（与旧行为一致）
+    - 否则返回现有单例，绝不重置 ``_instance``；指定了 db_path 时关闭当前线程的旧连接，
+      路径与单例不同则告警（单例路径在进程内固定，重置会让旧线程握着旧连接）。
+    """
+    from features.sqlite_data_layer import QIDataDB
+
+    if db_path and QIDataDB._instance is None:
+        return QIDataDB(db_path=db_path)
+
+    db = QIDataDB()
+    if db_path:
+        db.close()
+        try:
+            same = os.path.realpath(db_path) == os.path.realpath(str(db._db_path))
+        except OSError:
+            same = False
+        if not same:
+            logger.warning(
+                "refresh_to_sqlite: db_path=%s 与运行中的单例 %s 不同，按单例路径写入（不再重置单例）",
+                db_path, db._db_path,
+            )
+    return db
+
+
 def refresh_to_sqlite(db_path: str = None, full: bool = False) -> dict:
     """
     从数据源拉取数据并写入 SQLite
@@ -598,12 +625,10 @@ def refresh_to_sqlite(db_path: str = None, full: bool = False) -> dict:
     from features.sqlite_data_layer import QIDataDB
 
     # 如果指定了 db_path, 创建新实例
-    if db_path:
-        # 重置单例
-        QIDataDB._instance = None
-        db = QIDataDB(db_path=db_path)
-    else:
-        db = QIDataDB()
+    # A5：不再 ``QIDataDB._instance = None`` 重置单例——旧线程仍握着旧连接、单例被永久改指。
+    # 单例已存在时只关闭其当前线程的连接（连接已按操作开关，旧线程不再持有陈旧连接）；
+    # 目标路径与单例不同时仅告警，进程内以单例路径为准。
+    db = _select_db_for_refresh(db_path)
 
     results = {}
 

@@ -14,11 +14,11 @@ QuantInsight Pro - 数据刷新脚本
     python refresh_data.py           # 快速模式 (~30s): 行情/资金流/宏观
     python refresh_data.py --full    # 完整模式 (~5min): 含 Top100 个股历史
 
-Cron 示例:
+Cron 示例（路径按实际部署位置替换；QI-DL-020：原阿里云 ECS /opt/quantinsight 路径已随 ECS 退役删除）:
     # 工作日每 30 分钟刷新行情
-    */30 9-15 * * 1-5 cd /opt/quantinsight && python streamlit_app/refresh_data.py >> /opt/quantinsight/logs/refresh.log 2>&1
+    */30 9-15 * * 1-5 cd <deploy_root> && python streamlit_app/refresh_data.py >> <deploy_root>/logs/refresh.log 2>&1
     # 每日收盘后完整刷新
-    0 16 * * 1-5 cd /opt/quantinsight && python streamlit_app/refresh_data.py --full >> /opt/quantinsight/logs/refresh.log 2>&1
+    0 16 * * 1-5 cd <deploy_root> && python streamlit_app/refresh_data.py --full >> <deploy_root>/logs/refresh.log 2>&1
 
 版本: 2.0
 日期: 2026-06-16
@@ -45,13 +45,14 @@ from features.sqlite_data_layer import QIDataDB
 # 日志配置
 # ============================================================================
 
-_ECS_LOG_DIR = Path("/opt/quantinsight/logs")
+# 日志目录（cwd 相对）。QI-DL-020：原 _ECS_LOG_DIR=/opt/quantinsight/logs 分支随阿里云 ECS 退役删除，
+# 未设 ECS 路径时此前本就落到 ./logs，行为不变。
 _LOCAL_LOG_DIR = Path("./logs")
 
 
 def _setup_logging():
     """配置日志输出到文件和终端"""
-    log_dir = _ECS_LOG_DIR if _ECS_LOG_DIR.parent.exists() else _LOCAL_LOG_DIR
+    log_dir = _LOCAL_LOG_DIR
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / "refresh.log"
 
@@ -144,7 +145,8 @@ def _ensure_stock_spot_from_history(results: dict) -> None:
     """实时行情 API 失败或清洗后无数据时，用 stock_history 最新 K 线回填 stock_spot"""
     db = QIDataDB()
     try:
-        count = db._get_conn().execute("SELECT COUNT(*) FROM stock_spot").fetchone()[0]
+        with db.connection(read_only=True) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM stock_spot").fetchone()[0]
     except Exception:
         count = 0
     if count > 0:
@@ -157,7 +159,8 @@ def _ensure_stock_spot_from_history(results: dict) -> None:
         return
 
     db.upsert_stock_spot_rows(spot, source="history_latest")
-    count = db._get_conn().execute("SELECT COUNT(*) FROM stock_spot").fetchone()[0]
+    with db.connection(read_only=True) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM stock_spot").fetchone()[0]
     if count > 0:
         results["stock_spot"] = True
         print(f"  ✅ stock_spot (history 回填): {count} rows")

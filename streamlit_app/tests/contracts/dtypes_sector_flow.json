@@ -1,0 +1,39 @@
+{
+  "table": "sector_flow",
+  "columns": [
+    "id",
+    "date",
+    "sector_name",
+    "change_pct",
+    "net_flow",
+    "lead_stock"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 0,
+  "pandas": {
+    "2.3": {
+      "id": "object",
+      "date": "object",
+      "sector_name": "object",
+      "change_pct": "object",
+      "net_flow": "object",
+      "lead_stock": "object"
+    },
+    "3.0": {
+      "id": "object",
+      "date": "object",
+      "sector_name": "object",
+      "change_pct": "object",
+      "net_flow": "object",
+      "lead_stock": "object"
+    },
+    "3.1": {
+      "id": "object",
+      "date": "object",
+      "sector_name": "object",
+      "change_pct": "object",
+      "net_flow": "object",
+      "lead_stock": "object"
+    }
+  }
+}

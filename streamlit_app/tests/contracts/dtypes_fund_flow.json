@@ -1,0 +1,31 @@
+{
+  "table": "fund_flow",
+  "columns": [
+    "date",
+    "main_flow",
+    "retail_flow",
+    "north_flow"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 0,
+  "pandas": {
+    "2.3": {
+      "date": "object",
+      "main_flow": "object",
+      "retail_flow": "object",
+      "north_flow": "object"
+    },
+    "3.0": {
+      "date": "object",
+      "main_flow": "object",
+      "retail_flow": "object",
+      "north_flow": "object"
+    },
+    "3.1": {
+      "date": "object",
+      "main_flow": "object",
+      "retail_flow": "object",
+      "north_flow": "object"
+    }
+  }
+}

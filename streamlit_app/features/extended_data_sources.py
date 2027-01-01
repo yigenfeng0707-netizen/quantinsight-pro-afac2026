@@ -58,9 +58,32 @@ class FetchResult:
     error: Optional[str] = None
 
 
+def _resolve_ak(func):
+    """把 akshare 函数名解析成可调用对象；缺失返回 None。
+
+    ``func`` 可以是可调用对象，或函数名字符串，或候选名序列（按序取第一个存在的）。
+    用名字而不是直接写 ``ak.xxx``：akshare 升级会改名 / 删函数（1.20.45 把 stock_fund_flow_big_deal
+    改成 _ths；北向资金类函数 2024 年后整体移除），直接写 ``ak.xxx`` 会在**属性访问处**抛
+    AttributeError，逃出 _ak_call 的 try，把整个页面炸掉（CI 冒烟在 akshare ≥1.20.45 上抓到）。
+    """
+    if callable(func):
+        return func
+    import akshare as ak
+    names = [func] if isinstance(func, str) else list(func)
+    for name in names:
+        fn = getattr(ak, name, None)
+        if callable(fn):
+            return fn
+    logger.warning("akshare 函数不存在（已改名或移除）: %s", "/".join(names))
+    return None
+
+
 def _ak_call(func, *args, timeout: int = 12, **kwargs):
-    """带超时的 akshare 调用，避免 ECS 网络阻塞拖死 UI。"""
+    """带超时的 akshare 调用，避免网络阻塞拖死 UI。``func`` 见 ``_resolve_ak``（推荐传名字）。"""
     if not HAS_AKSHARE:
+        return None
+    fn = _resolve_ak(func)
+    if fn is None:
         return None
     import threading
 
@@ -68,7 +91,7 @@ def _ak_call(func, *args, timeout: int = 12, **kwargs):
 
     def _worker():
         try:
-            result["df"] = func(*args, **kwargs)
+            result["df"] = fn(*args, **kwargs)
         except Exception as e:
             result["err"] = e
 
@@ -76,10 +99,10 @@ def _ak_call(func, *args, timeout: int = 12, **kwargs):
     t.start()
     t.join(timeout)
     if t.is_alive():
-        logger.warning("akshare %s 超时(%ss)", getattr(func, "__name__", func), timeout)
+        logger.warning("akshare %s 超时(%ss)", getattr(fn, "__name__", fn), timeout)
         return None
     if result["err"] is not None:
-        logger.warning("akshare %s 失败: %s", getattr(func, "__name__", func), result["err"])
+        logger.warning("akshare %s 失败: %s", getattr(fn, "__name__", fn), result["err"])
         return None
     return result["df"]
 
@@ -134,10 +157,10 @@ _STATIC_BREADTH = {
 
 def fetch_concept_boards(top_n: int = 30) -> FetchResult:
     """概念板块涨跌排行（含 SQLite sector_flow / 历史缓存兜底）"""
-    df = _ak_call(ak.stock_board_concept_name_em)
+    df = _ak_call("stock_board_concept_name_em")
     if df is not None and not df.empty:
         return FetchResult(True, "akshare", df.head(top_n))
-    df = _ak_call(ak.stock_board_industry_name_em)
+    df = _ak_call("stock_board_industry_name_em")
     if df is not None and not df.empty:
         return FetchResult(True, "akshare_industry", df.head(top_n))
 
@@ -189,7 +212,7 @@ def fetch_concept_boards(top_n: int = 30) -> FetchResult:
 
 def fetch_dividend_history(code: str) -> FetchResult:
     """分红历史"""
-    df = _ak_call(ak.stock_history_dividend_detail_em, symbol=code)
+    df = _ak_call("stock_history_dividend_detail_em", symbol=code)
     if df is not None and not df.empty:
         return FetchResult(True, "akshare", df)
     return FetchResult(False, "none", None, "分红数据获取失败")
@@ -215,7 +238,7 @@ def fetch_macro_from_sqlite() -> FetchResult:
 def fetch_market_news(limit: int = 25) -> FetchResult:
     """财经/市场新闻 — akshare 限时尝试，失败秒回演示数据。"""
     for sym in ("财经", "沪深", "A股"):
-        df = _ak_call(ak.stock_news_em, symbol=sym, timeout=8)
+        df = _ak_call("stock_news_em", symbol=sym, timeout=8)
         if df is not None and not df.empty:
             return FetchResult(True, "akshare", df.head(limit))
     demo = pd.DataFrame({
@@ -234,7 +257,7 @@ def fetch_market_news(limit: int = 25) -> FetchResult:
 
 def fetch_institutional_research(top_n: int = 15) -> FetchResult:
     """机构调研热度"""
-    df = _ak_call(ak.stock_jgdy_tj_em)
+    df = _ak_call("stock_jgdy_tj_em")
     if df is not None and not df.empty:
         return FetchResult(True, "akshare", df.head(top_n))
     demo = pd.DataFrame({
@@ -247,7 +270,7 @@ def fetch_institutional_research(top_n: int = 15) -> FetchResult:
 
 def fetch_pledge_by_industry(top_n: int = 12) -> FetchResult:
     """行业股权质押比例"""
-    df = _ak_call(ak.stock_gpzy_industry_data_em)
+    df = _ak_call("stock_gpzy_industry_data_em")
     if df is not None and not df.empty:
         return FetchResult(True, "akshare", df.head(top_n))
     demo = pd.DataFrame({
@@ -259,10 +282,10 @@ def fetch_pledge_by_industry(top_n: int = 12) -> FetchResult:
 
 def fetch_block_deals(limit: int = 20) -> FetchResult:
     """大宗交易"""
-    df = _ak_call(ak.stock_dzjy_mrtj)
+    df = _ak_call("stock_dzjy_mrtj")
     if df is not None and not df.empty:
         return FetchResult(True, "akshare", df.head(limit))
-    df = _ak_call(ak.stock_fund_flow_big_deal)
+    df = _ak_call(("stock_fund_flow_big_deal_ths", "stock_fund_flow_big_deal"))  # akshare 1.20.45 改名
     if df is not None and not df.empty:
         return FetchResult(True, "akshare_big_deal", df.head(limit))
     demo = pd.DataFrame({
@@ -277,7 +300,7 @@ def fetch_block_deals(limit: int = 20) -> FetchResult:
 def fetch_market_research_reports(limit: int = 15) -> FetchResult:
     """市场研报速览（龙头样本）"""
     for code in ("600519", "300750", "601318"):
-        df = _ak_call(ak.stock_research_report_em, symbol=code)
+        df = _ak_call("stock_research_report_em", symbol=code)
         if df is not None and not df.empty:
             out = df.head(limit).copy()
             out["样本代码"] = code
@@ -310,7 +333,7 @@ def fetch_satellite_activity_proxy() -> FetchResult:
 def fetch_lhb_summary(date: str = None) -> FetchResult:
     """龙虎榜每日统计"""
     date = date or datetime.now().strftime("%Y%m%d")
-    df = _ak_call(ak.stock_lhb_detail_em, start_date=date, end_date=date)
+    df = _ak_call("stock_lhb_detail_em", start_date=date, end_date=date)
     if df is not None and not df.empty:
         return FetchResult(True, "akshare", df)
     return FetchResult(False, "none", None, "龙虎榜暂无数据")
@@ -341,7 +364,7 @@ def fetch_limit_stats() -> FetchResult:
         except Exception:
             pass
     if spot is None or (isinstance(spot, pd.DataFrame) and spot.empty):
-        spot = _ak_call(ak.stock_zh_a_spot_em)
+        spot = _ak_call("stock_zh_a_spot_em")
 
     stats = _compute_market_breadth_from_spot(spot) if spot is not None else None
     if stats and stats.get("total", 0) > 0:
@@ -382,7 +405,7 @@ def fetch_limit_stats() -> FetchResult:
 
 def fetch_stock_news(code: str, limit: int = 20) -> FetchResult:
     """个股新闻"""
-    df = _ak_call(ak.stock_news_em, symbol=code)
+    df = _ak_call("stock_news_em", symbol=code)
     if df is not None and not df.empty:
         return FetchResult(True, "akshare", df.head(limit))
     return FetchResult(False, "none", pd.DataFrame(), "新闻获取失败")
@@ -390,10 +413,10 @@ def fetch_stock_news(code: str, limit: int = 20) -> FetchResult:
 
 def fetch_financial_indicator(code: str) -> FetchResult:
     """财务分析指标（THS）"""
-    df = _ak_call(ak.stock_financial_analysis_indicator_em, symbol=code, indicator="按报告期")
+    df = _ak_call("stock_financial_analysis_indicator_em", symbol=code, indicator="按报告期")
     if df is not None and not df.empty:
         return FetchResult(True, "akshare", df)
-    df = _ak_call(ak.stock_financial_abstract_ths, symbol=code)
+    df = _ak_call("stock_financial_abstract_ths", symbol=code)
     if df is not None and not df.empty:
         return FetchResult(True, "akshare_ths", df)
     return FetchResult(False, "none", None, "财务指标获取失败")
@@ -401,7 +424,7 @@ def fetch_financial_indicator(code: str) -> FetchResult:
 
 def fetch_futures_main() -> FetchResult:
     """国内期货主力合约"""
-    df = _ak_call(ak.futures_main_sina)
+    df = _ak_call("futures_main_sina")
     if df is not None and not df.empty:
         return FetchResult(True, "akshare_sina", df)
     return FetchResult(False, "none", None, "期货数据获取失败")
@@ -440,7 +463,7 @@ def fetch_northbound_series(days: int = 30) -> FetchResult:
             return FetchResult(True, "eastmoney_http", df)
     except Exception as e:
         logger.debug("em northbound: %s", e)
-    df = _ak_call(ak.stock_hsgt_north_net_flow_in_em, symbol="北向")
+    df = _ak_call("stock_hsgt_north_net_flow_in_em", symbol="北向")
     if df is not None and not df.empty:
         return FetchResult(True, "akshare", df)
     return FetchResult(False, "none", None, "北向资金序列获取失败")
@@ -448,7 +471,7 @@ def fetch_northbound_series(days: int = 30) -> FetchResult:
 
 def fetch_research_reports(code: str, limit: int = 10) -> FetchResult:
     """机构研报（东方财富）"""
-    df = _ak_call(ak.stock_research_report_em, symbol=code)
+    df = _ak_call("stock_research_report_em", symbol=code)
     if df is not None and not df.empty:
         return FetchResult(True, "akshare", df.head(limit))
     return FetchResult(False, "none", pd.DataFrame(), "研报获取失败")
@@ -529,7 +552,7 @@ def probe_sources() -> List[Dict[str, Any]]:
         results.append({"name": "SQLite 缓存", "ok": False, "detail": str(e)[:60]})
 
     if HAS_AKSHARE:
-        df = _ak_call(ak.stock_zh_index_spot_em)
+        df = _ak_call("stock_zh_index_spot_em")
         results.append({
             "name": "AKShare",
             "ok": df is not None and not df.empty,

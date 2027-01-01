@@ -1,0 +1,43 @@
+{
+  "table": "financials",
+  "columns": [
+    "code",
+    "period",
+    "metric_key",
+    "value",
+    "unit",
+    "source",
+    "updated_at"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 4680,
+  "pandas": {
+    "2.3": {
+      "code": "object",
+      "period": "object",
+      "metric_key": "object",
+      "value": "float64",
+      "unit": "object",
+      "source": "object",
+      "updated_at": "object"
+    },
+    "3.0": {
+      "code": "str",
+      "period": "str",
+      "metric_key": "str",
+      "value": "float64",
+      "unit": "str",
+      "source": "str",
+      "updated_at": "str"
+    },
+    "3.1": {
+      "code": "str",
+      "period": "str",
+      "metric_key": "str",
+      "value": "float64",
+      "unit": "str",
+      "source": "str",
+      "updated_at": "str"
+    }
+  }
+}

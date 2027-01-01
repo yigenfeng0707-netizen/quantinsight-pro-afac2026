@@ -15,11 +15,11 @@ page.setDefaultTimeout(60000);
 await page.goto(BASE, { waitUntil: "load" });
 await page.waitForTimeout(20000);
 
-// 登录（gate 内直接登录；roadshow 已注册）
+// 登录（gate 内直接登录；roadshow 已注册）。口令从 QI_DEMO_PASSWORD 读取（QI-DL-020：不再硬编码）
 const body = await page.locator("body").innerText();
 if (body.includes("登录") && !body.includes("选择功能模块")) {
   await page.locator('input[placeholder="请输入用户名"]').fill("roadshow");
-  await page.locator('input[placeholder="请输入密码"]').fill("Roadshow2026!");
+  await page.locator('input[placeholder="请输入密码"]').fill(process.env.QI_DEMO_PASSWORD || "");
   await page.getByRole("button", { name: /登录/ }).last().click();
   await page.waitForTimeout(12000);
 }

@@ -1,0 +1,31 @@
+{
+  "table": "data_meta",
+  "columns": [
+    "table_name",
+    "last_updated",
+    "row_count",
+    "source"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 2,
+  "pandas": {
+    "2.3": {
+      "table_name": "object",
+      "last_updated": "object",
+      "row_count": "int64",
+      "source": "object"
+    },
+    "3.0": {
+      "table_name": "str",
+      "last_updated": "str",
+      "row_count": "int64",
+      "source": "str"
+    },
+    "3.1": {
+      "table_name": "str",
+      "last_updated": "str",
+      "row_count": "int64",
+      "source": "str"
+    }
+  }
+}

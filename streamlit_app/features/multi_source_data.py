@@ -88,8 +88,9 @@ try:
     _DASHSCOPE_MODEL = "text-embedding-v2"
     _DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings"
     # 尝试从 secrets.toml 读取
+    # 候选顺序：cwd 相对（魔搭创空间 cwd=/app → /app/.streamlit/secrets.toml，由 CI 注入；本地在 streamlit_app/ 下运行亦命中）
+    # → 仓库根相对（本地开发布局）。QI-DL-020：原 /opt/quantinsight ECS 候选随阿里云 ECS 退役删除。
     _secrets_paths = [
-        "/opt/quantinsight/.streamlit/secrets.toml",
         ".streamlit/secrets.toml",
         "streamlit_app/.streamlit/secrets.toml",
     ]

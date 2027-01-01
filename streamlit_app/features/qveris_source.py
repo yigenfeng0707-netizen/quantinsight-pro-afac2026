@@ -103,10 +103,13 @@ _tool_cache: Dict[str, Tuple[str, str]] = {}
 
 
 def _secrets_paths() -> List[Path]:
+    """secrets.toml 候选：模块相对（魔搭创空间 → /app/.streamlit/secrets.toml，CI 注入处）→ 环境变量覆盖。
+
+    QI-DL-020：原 /opt/quantinsight 候选随阿里云 ECS 退役删除。
+    """
     app_dir = Path(__file__).resolve().parents[1]
     return [
         app_dir / ".streamlit" / "secrets.toml",
-        Path("/opt/quantinsight/.streamlit/secrets.toml"),
         Path(os.environ.get("QVERIS_SECRETS_PATH", "")),
     ]
 
@@ -519,7 +522,9 @@ def sync_historical_to_sqlite(
             df = fetch_stock_history(bare, start_date, end_date, client=client)
             if df is not None and not df.empty:
                 db.upsert_stock_history(bare, df)
-                db._update_meta("stock_history", len(df), source="qveris")
+                # A2：row_count 必须是表级 COUNT(*)（此前用单只股票的 len(df) 覆盖了表级总数），
+                # 这里只补记 source=qveris；刷新与写入各自成事务
+                db.refresh_meta("stock_history", source="qveris")
                 success += 1
                 print(f"  [OK] [{i+1}/{len(codes)}] {bare}: {len(df)} bars")
             else:

@@ -1,0 +1,31 @@
+{
+  "table": "margin_trading",
+  "columns": [
+    "date",
+    "buy_amount",
+    "sell_amount",
+    "balance"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 0,
+  "pandas": {
+    "2.3": {
+      "date": "object",
+      "buy_amount": "object",
+      "sell_amount": "object",
+      "balance": "object"
+    },
+    "3.0": {
+      "date": "object",
+      "buy_amount": "object",
+      "sell_amount": "object",
+      "balance": "object"
+    },
+    "3.1": {
+      "date": "object",
+      "buy_amount": "object",
+      "sell_amount": "object",
+      "balance": "object"
+    }
+  }
+}

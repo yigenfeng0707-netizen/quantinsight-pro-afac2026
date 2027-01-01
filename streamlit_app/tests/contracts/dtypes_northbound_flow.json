@@ -1,0 +1,31 @@
+{
+  "table": "northbound_flow",
+  "columns": [
+    "date",
+    "net_flow",
+    "sh_flow",
+    "sz_flow"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 0,
+  "pandas": {
+    "2.3": {
+      "date": "object",
+      "net_flow": "object",
+      "sh_flow": "object",
+      "sz_flow": "object"
+    },
+    "3.0": {
+      "date": "object",
+      "net_flow": "object",
+      "sh_flow": "object",
+      "sz_flow": "object"
+    },
+    "3.1": {
+      "date": "object",
+      "net_flow": "object",
+      "sh_flow": "object",
+      "sz_flow": "object"
+    }
+  }
+}

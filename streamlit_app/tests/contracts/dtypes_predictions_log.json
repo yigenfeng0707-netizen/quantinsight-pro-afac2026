@@ -1,0 +1,39 @@
+{
+  "table": "predictions_log",
+  "columns": [
+    "id",
+    "ts",
+    "model_id",
+    "code",
+    "asof_date",
+    "pred_20d"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 3196,
+  "pandas": {
+    "2.3": {
+      "id": "int64",
+      "ts": "object",
+      "model_id": "object",
+      "code": "object",
+      "asof_date": "object",
+      "pred_20d": "float64"
+    },
+    "3.0": {
+      "id": "int64",
+      "ts": "str",
+      "model_id": "str",
+      "code": "str",
+      "asof_date": "str",
+      "pred_20d": "float64"
+    },
+    "3.1": {
+      "id": "int64",
+      "ts": "str",
+      "model_id": "str",
+      "code": "str",
+      "asof_date": "str",
+      "pred_20d": "float64"
+    }
+  }
+}

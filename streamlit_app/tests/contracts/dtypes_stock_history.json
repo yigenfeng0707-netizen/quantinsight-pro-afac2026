@@ -1,0 +1,55 @@
+{
+  "table": "stock_history",
+  "columns": [
+    "code",
+    "date",
+    "open",
+    "close",
+    "high",
+    "low",
+    "volume",
+    "amount",
+    "pct_change",
+    "turnover"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 194145,
+  "pandas": {
+    "2.3": {
+      "code": "object",
+      "date": "object",
+      "open": "float64",
+      "close": "float64",
+      "high": "float64",
+      "low": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "pct_change": "float64",
+      "turnover": "float64"
+    },
+    "3.0": {
+      "code": "str",
+      "date": "str",
+      "open": "float64",
+      "close": "float64",
+      "high": "float64",
+      "low": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "pct_change": "float64",
+      "turnover": "float64"
+    },
+    "3.1": {
+      "code": "str",
+      "date": "str",
+      "open": "float64",
+      "close": "float64",
+      "high": "float64",
+      "low": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "pct_change": "float64",
+      "turnover": "float64"
+    }
+  }
+}

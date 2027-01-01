@@ -1,0 +1,27 @@
+{
+  "table": "macro_snapshot",
+  "columns": [
+    "date",
+    "data_json",
+    "updated_at"
+  ],
+  "index_type": "RangeIndex",
+  "row_count_at_baseline": 0,
+  "pandas": {
+    "2.3": {
+      "date": "object",
+      "data_json": "object",
+      "updated_at": "object"
+    },
+    "3.0": {
+      "date": "object",
+      "data_json": "object",
+      "updated_at": "object"
+    },
+    "3.1": {
+      "date": "object",
+      "data_json": "object",
+      "updated_at": "object"
+    }
+  }
+}
