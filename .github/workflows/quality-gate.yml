@@ -13,6 +13,8 @@ on:
       - 'streamlit_app/**'
       - 'scripts/production_check.py'
       - '.github/workflows/quality-gate.yml'
+      - '.gitleaks.toml'
+      - '.pre-commit-config.yaml'
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -133,3 +135,46 @@ jobs:
           name: unit-tests-report
           path: unit-tests.xml
           if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------------------------
+  # 密钥扫描（QI-DL-042）：与本地 pre-commit 同规则（gitleaks v8.30.1 + .gitleaks.toml）。
+  # 只扫"本次新增的提交"（PR: origin/base..HEAD；push: before..HEAD），历史存量泄露由轮换处理，
+  # 避免首次接入被陈旧夹具卡死；无可比范围（新建分支/workflow_dispatch）时扫工作树。
+  # ---------------------------------------------------------------------------------------------
+  secret-scan:
+    if: github.repository == 'yigenfeng0707-netizen/quantinsight-pro-afac2026'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks v8.30.1
+        run: |
+          curl -sSL -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Scan new commits with gitleaks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            RANGE="origin/${BASE_REF}..HEAD"
+          elif [ -n "${BEFORE_SHA:-}" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            RANGE="${BEFORE_SHA}..HEAD"
+          else
+            RANGE=""
+          fi
+          if [ -n "$RANGE" ]; then
+            echo "gitleaks git range: $RANGE"
+            gitleaks git . --log-opts="$RANGE" --redact --verbose --config .gitleaks.toml
+          else
+            echo "no commit range (new branch / workflow_dispatch) — scanning working tree"
+            gitleaks dir . --redact --verbose --config .gitleaks.toml
+          fi

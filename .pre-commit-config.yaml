@@ -1,0 +1,9 @@
+# QI-DL-042：预提交密钥扫描（gitleaks）
+# 本地启用：pip install pre-commit && pre-commit install
+# 规则见 .gitleaks.toml；CI 同规则见 .github/workflows/quality-gate.yml 的 secret-scan 作业。
+default_install_hook_types: [pre-commit]
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
