@@ -659,7 +659,8 @@ def render_shap_dashboard(auto_run: bool = False):
                          if r.get(_code_col)]
                 if _mid and _rows:
                     from features.sqlite_data_layer import QIDataDB
-                    QIDataDB().log_predictions(_mid, _rows)
+                    # A3：批量 upsert（同 model+code+asof 覆盖，单事务），不再每次渲染追加重复行
+                    QIDataDB().log_predictions_batch(_mid, _rows)
                     logger.info("predictions_log 落 %d 行 (%s @ %s)",
                                 len(_rows), _mid, _asof)
             except Exception as _e:
