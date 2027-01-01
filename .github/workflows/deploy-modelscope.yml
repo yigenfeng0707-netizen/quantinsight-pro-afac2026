@@ -210,3 +210,81 @@ jobs:
           echo "Public URL -> HTTP $code"
           grep -o "Streamlit" /tmp/page.html | head -1 || true
           [ "$code" = "200" ] && echo "=== VERIFIED: https://${MS_OWNER}-${MS_REPO}.ms.show ===" || exit 1
+
+      # QI-DL-010：取容器运行日志里的探针行（镜像内包版本 = QI-DL-006 取数口；E1 持久卷语义；E9 出网）。
+      # 魔搭 OpenAPI：GET /studios/{owner}/{repo}/logs/{build|run}。只上传探针/entrypoint 行（不含运行期其它日志），
+      # 构建失败时额外打印 build 日志尾部以便定位（如 exec 形式 CMD 被构建器拒绝）。
+      - name: Fetch probe result from container logs
+        if: always()
+        env:
+          MS_TOKEN: ${{ secrets.MODELSCOPE_API_KEY }}
+          MS_OWNER: ${{ vars.MS_OWNER }}
+          MS_REPO: ${{ vars.MS_REPO_NAME }}
+        run: |
+          set -e
+          mkdir -p /tmp/mslogs
+          for lt in run build; do
+            code=$(curl -s -o "/tmp/mslogs/$lt.json" -w "%{http_code}" \
+              -H "Authorization: Bearer $MS_TOKEN" -A "Mozilla/5.0" \
+              "https://modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO/logs/$lt" || echo "000")
+            echo "logs/$lt -> HTTP $code ($(wc -c < "/tmp/mslogs/$lt.json" 2>/dev/null || echo 0) bytes)"
+          done
+          python3 - <<'EOF'
+          import json, pathlib
+          out = pathlib.Path("/tmp/mslogs")
+          def text_of(name):
+              p = out / name
+              if not p.exists() or p.stat().st_size == 0:
+                  return ""
+              raw = p.read_text(encoding="utf-8", errors="replace")
+              try:
+                  d = json.loads(raw)
+              except Exception:
+                  return raw
+              def walk(x):                       # 兼容 {"data":{"logs":"…"}} / {"data":"…"} / [{"…":"…"}] 等包裹
+                  if isinstance(x, str):
+                      return x
+                  if isinstance(x, dict):
+                      return "\n".join(walk(v) for v in x.values())
+                  if isinstance(x, list):
+                      return "\n".join(walk(v) for v in x)
+                  return ""
+              return walk(d)
+          run_txt = text_of("run.json")
+          probe = [ln for ln in run_txt.splitlines() if "[probe_env]" in ln or "[entrypoint]" in ln]
+          (out / "probe_lines.txt").write_text("\n".join(probe) + "\n", encoding="utf-8")
+          print(f"=== probe/entrypoint lines: {len(probe)} (run log lines: {len(run_txt.splitlines())}) ===")
+          for ln in probe[-8:]:
+              print(ln[:2400])
+          for ln in reversed(probe):
+              if '"probe_version"' in ln and "[probe_env] " in ln:
+                  j = json.loads(ln.split("[probe_env] ", 1)[1])
+                  pk = j.get("env", {}).get("packages", {})
+                  print("PROBE_PACKAGES " + json.dumps(
+                      {k: pk.get(k) for k in ("pandas", "numpy", "pyarrow", "streamlit", "scipy", "tzdata")}, ensure_ascii=False))
+                  print("PROBE_PLATFORM " + json.dumps(
+                      {k: j.get(k) for k in ("python", "platform", "machine", "sqlite_version", "base", "skipped", "error")},
+                      ensure_ascii=False))
+                  print("PROBE_E1 " + json.dumps(j.get("E1"), ensure_ascii=False)[:800])
+                  print("PROBE_E2 " + json.dumps(j.get("E2"), ensure_ascii=False)[:800])
+                  print("PROBE_E3 " + json.dumps(j.get("E3"), ensure_ascii=False)[:600])
+                  print("PROBE_E9 " + json.dumps(j.get("E9"), ensure_ascii=False)[:600])
+                  break
+          build_txt = text_of("build.json")
+          if build_txt:
+              (out / "build_tail.txt").write_text("\n".join(build_txt.splitlines()[-80:]) + "\n", encoding="utf-8")
+          EOF
+      - name: Show build log tail on failure
+        if: failure()
+        run: |
+          echo "=== build log tail (last 80 lines) ==="
+          cat /tmp/mslogs/build_tail.txt 2>/dev/null || echo "(no build log captured)"
+      - name: Upload probe result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: modelscope-probe
+          path: |
+            /tmp/mslogs/probe_lines.txt
+            /tmp/mslogs/build_tail.txt
+          if-no-files-found: warn
