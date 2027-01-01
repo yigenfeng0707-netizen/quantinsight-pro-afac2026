@@ -82,4 +82,14 @@ S/I/U/D = SELECT/INSERT/UPDATE/DELETE。库级：`CONNECT` 授三个 LOGIN 角�
 - `05_guard_selfcheck.py` 须在 02 之后运行（用例读取迁移数据），依赖 numpy/pandas/sqlalchemy/psycopg_pool 模拟应用侧行为（G1–G5）。
 - 实测记录：2027-01-01 PG 17.12 / psycopg 3.3.11，20 表 199,857 行（归档 10.52 s；本目录入库后复跑 10.87 s）；reconcile PASS，20 表行级 sha256 与归档逐一相同；selfcheck 45/45。样例 manifest 见 `examples/`。
 - `03_verify.sql` §2 的 `UNION ALL` 未加 `ORDER BY`，大表列汇总行的输出顺序在并行 Append 下不稳定；比对日志请按集合比较，值应逐行相同。
-- 未决：CI Actions 的 PG service container（TodoList QI-DL-031 后半项）尚未接入，不在本目录范围。
+- CI：Actions 的 PG service container 已接入（TodoList QI-DL-031 后半项）——`.github/workflows/db-gates.yml`，入口 `ci_run.sh`，见下节「CI（GitHub Actions）」。
+
+## CI（GitHub Actions）
+
+`.github/workflows/db-gates.yml`（名 `DB Gates`）在 `ubuntu-latest` 上用 `postgres:17-alpine` service container（库 `qi`、`127.0.0.1:5432`、`TZ`/`PGTZ=Asia/Shanghai`、`pg_isready` 健康检查）跑上面的命令序列 1→5：
+
+- **触发**：`deploy/pg/**`、`streamlit_app/data/qi_data.db`、`streamlit_app/data/users.db` 或该 workflow 文件变化的 push / PR（→ `main`），以及手动 `workflow_dispatch`；`timeout-minutes: 15`、`permissions: contents: read`，仓库守卫同 quality-gate。
+- **判定**：`04_reconcile.py` 必须输出 `RESULT: PASS — all tables bit-identical`、`05_guard_selfcheck.py` 必须输出 `RESULT: PASS — 45/45 cases passed`，且任一步非零退出即 job 失败（PR 检查红叉）。各步日志、`timings.tsv` 与 manifest 以 artifact `db-gates-logs` 上传（`if: always()`），汇总写入 step summary。口令为固定的一次性 CI 占位值（不是 secret）。
+- **统一入口 `ci_run.sh`**：CI 与本地共用同一脚本（`deploy/pg/ci_run.sh`，参数见文件头：`PG_CONTAINER` / `QI_PG_PORT` / `QI_PG_ADMIN_PW` / `QI_APP_PW` `QI_ETL_PW` `QI_RO_PW` / `SRC_DIR` / `PY`）。01/03 经 `docker exec -i $PG_CONTAINER psql -U postgres -d qi` 执行（CI 传 `job.services.postgres.id`），02/04/05 从宿主侧连 `127.0.0.1:$QI_PG_PORT`；日志与 manifest 只写仓库外的临时目录（`${RUNNER_TEMP:-/tmp}/qi-pg-gates-logs`）。工件 01–05 零修改，平台差异（UTF-8、时区、端口）在脚本环境层处理。
+- **本地验证 = 同一脚本**：对 compose 实例跑 `PG_CONTAINER=qi-pg-local QI_PG_PORT=5433 bash deploy/pg/ci_run.sh`（先 `docker compose up -d --wait`；`QI_PG_ADMIN_PW` 填 `.env` 的 `POSTGRES_PASSWORD`，三个角色口令仍只走环境变量）。
+- **重跑须知**：05 会写入不可删除的审计行（`audit.audit_log` append-only）；之后在同一实例上重跑 02，`DELETE auth.users` 会被 FK RESTRICT 拦下（有意为之，脚本以非零退出）。CI 每次 job 都是新容器，不受影响；本地重跑前先 `docker compose down -v && docker compose up -d --wait`。01（幂等 + 重置角色口令）与 02（DELETE+COPY）本身可重跑——前提是库里尚无审计行。
