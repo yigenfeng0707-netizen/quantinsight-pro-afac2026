@@ -105,8 +105,17 @@ def test_repo_reads_parity_on_real_rows(lite_repo, pg_repo):
     b = pg_repo.multi_hop_rows(win[0], win[-1])
     assert a and a == b
 
-    # 数据截止日
-    assert lite_repo.history_latest_date() == pg_repo.history_latest_date()
+    # 数据截止日：PG 库可能已被同库其它集成测试写入合成未来行（如 2099），
+    # 因此精确对账限制在源库窗口内（date <= SQLite 截止日）
+    from db.shim import date_to_str
+    lite_latest = lite_repo.history_latest_date()
+    assert lite_latest is not None
+    assert pg_repo.history_latest_date() >= lite_latest
+    with pg_repo.read() as conn:
+        pg_bounded = conn.execute(
+            text("SELECT MAX(date) FROM stock_history WHERE close IS NOT NULL "
+                 "AND date <= CAST(:d AS date)"), {"d": lite_latest}).scalar()
+    assert date_to_str(pg_bounded) == lite_latest
     assert lite_repo.macro_latest() == pg_repo.macro_latest()
 
 
