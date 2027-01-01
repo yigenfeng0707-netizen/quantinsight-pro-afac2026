@@ -33,13 +33,20 @@ POLL_S = 20
 DEPLOY_APPEAR_S = 180
 
 EXIT_OK, EXIT_RED, EXIT_INCOMPLETE, EXIT_ERROR, EXIT_DEPLOY_RED = 0, 2, 3, 4, 5
+RETRIES = 3
 
 
 def gh_json(*args: str):
-    p = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8")
-    if p.returncode != 0:
-        raise RuntimeError(f"gh {' '.join(args[:4])}… -> exit {p.returncode}: {p.stderr.strip()[:300]}")
-    return json.loads(p.stdout)
+    """gh 调用 + JSON 解析；失败重试 RETRIES 次（GitHub API 偶发 TLS handshake timeout / 连接重置，
+    2027-01-01 盯重建时被一次超时打崩过），仍失败才抛 RuntimeError。"""
+    p = None
+    for attempt in range(1, RETRIES + 1):
+        p = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8")
+        if p.returncode == 0:
+            return json.loads(p.stdout)
+        if attempt < RETRIES:
+            time.sleep(2 * attempt)
+    raise RuntimeError(f"gh {' '.join(args[:4])}… -> exit {p.returncode}（已重试 {RETRIES} 次）: {p.stderr.strip()[:300]}")
 
 
 def log(msg: str) -> None:
@@ -138,6 +145,17 @@ def watch_deploy(repo: str, sha: str, timeout_min: float) -> int:
             if r["conclusion"] == "success":
                 log("重建成功")
                 return EXIT_OK
+            if r["conclusion"] == "cancelled":
+                # concurrency.cancel-in-progress：被同组更新的 run 取消（2027-01-01 实测：合并后 30 秒内
+                # 有人手动 workflow_dispatch 同一提交）。同一提交若已有成功的 run，线上仍是本提交
+                others = gh_json("run", "list", "--repo", repo, "--workflow", DEPLOY_WORKFLOW, "--commit", sha,
+                                 "--json", "databaseId,conclusion", "--limit", "5")
+                ok = [x for x in others if x["databaseId"] != run_id and x["conclusion"] == "success"]
+                if ok:
+                    log(f"run {run_id} 被 concurrency 取消，但同一提交已由 run {ok[0]['databaseId']} 部署成功")
+                    return EXIT_OK
+                log(f"run {run_id} 被 concurrency 取消，且同一提交没有成功的部署 run——请人工核对后决定是否重触发")
+                return EXIT_DEPLOY_RED
             log("重建失败——按约定立即 revert")
             return EXIT_DEPLOY_RED
         if time.monotonic() > deadline:
@@ -159,11 +177,12 @@ def main() -> int:
     required = [r.strip() for r in a.required.split(",") if r.strip()]
     try:
         sha = merge_when_green(a.repo, a.pr, required, a.timeout_min, a.dry_run)
+        if a.watch_deploy and sha:
+            return watch_deploy(a.repo, sha, a.deploy_timeout_min)
     except (RuntimeError, subprocess.CalledProcessError) as e:
+        # 合并已成功时盯重建出错不算合并失败：错误信息里带上 merge sha，便于人工接手
         print(f"错误：{e}", file=sys.stderr, flush=True)
         return EXIT_ERROR
-    if a.watch_deploy and sha:
-        return watch_deploy(a.repo, sha, a.deploy_timeout_min)
     return EXIT_OK
 
 

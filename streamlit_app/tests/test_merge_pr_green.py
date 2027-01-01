@@ -73,3 +73,72 @@ def test_legacy_commit_status_context(gate):
 def test_not_open_or_not_main_rejects(gate):
     assert gate.evaluate(_pr(GOOD, state="MERGED"), REQ)[0] == "reject"
     assert gate.evaluate(_pr(GOOD, base="dev"), REQ)[0] == "reject"
+
+
+# ------------------------------------------------------------------------------------------------
+# 盯重建的韧性（2027-01-01 实战暴露）：GitHub API 一次 TLS handshake timeout 把脚本打崩；合并后 30 秒内
+# 有人手动 workflow_dispatch 同一提交，push 触发的 run 被 concurrency 取消
+# ------------------------------------------------------------------------------------------------
+class _P:
+    def __init__(self, rc, out="", err=""):
+        self.returncode, self.stdout, self.stderr = rc, out, err
+
+
+def test_gh_json_retries_transient_failures_then_succeeds(gate, monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return _P(1, err="TLS handshake timeout") if len(calls) < 3 else _P(0, '[{"databaseId": 1}]')
+
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(gate.time, "sleep", lambda s: None)
+    assert gate.gh_json("run", "list") == [{"databaseId": 1}]
+    assert len(calls) == 3
+
+
+def test_gh_json_raises_after_retries_exhausted(gate, monkeypatch):
+    monkeypatch.setattr(gate.subprocess, "run", lambda cmd, **kw: _P(1, err="connection reset"))
+    monkeypatch.setattr(gate.time, "sleep", lambda s: None)
+    with pytest.raises(RuntimeError, match="已重试 3 次"):
+        gate.gh_json("run", "view", "1")
+
+
+def _patch_watch(gate, monkeypatch, seq):
+    it = iter(seq)
+    monkeypatch.setattr(gate, "gh_json", lambda *a: next(it))
+    monkeypatch.setattr(gate.time, "sleep", lambda s: None)
+
+
+def test_watch_deploy_tolerates_concurrency_cancel_when_same_commit_succeeded_elsewhere(gate, monkeypatch):
+    _patch_watch(gate, monkeypatch, [
+        [{"databaseId": 111}],                                                   # 找到最新 run
+        {"status": "COMPLETED", "conclusion": "cancelled"},                      # 被取消
+        [{"databaseId": 222, "conclusion": "success"}, {"databaseId": 111, "conclusion": "cancelled"}],
+    ])
+    assert gate.watch_deploy("r", "sha", 1) == gate.EXIT_OK
+
+
+def test_watch_deploy_cancel_without_successful_twin_is_red(gate, monkeypatch):
+    _patch_watch(gate, monkeypatch, [
+        [{"databaseId": 111}],
+        {"status": "COMPLETED", "conclusion": "cancelled"},
+        [{"databaseId": 111, "conclusion": "cancelled"}],
+    ])
+    assert gate.watch_deploy("r", "sha", 1) == gate.EXIT_DEPLOY_RED
+
+
+def test_watch_deploy_success_and_failure_paths(gate, monkeypatch):
+    _patch_watch(gate, monkeypatch, [[{"databaseId": 5}], {"status": "COMPLETED", "conclusion": "success"}])
+    assert gate.watch_deploy("r", "sha", 1) == gate.EXIT_OK
+    _patch_watch(gate, monkeypatch, [[{"databaseId": 6}], {"status": "COMPLETED", "conclusion": "failure"}])
+    assert gate.watch_deploy("r", "sha", 1) == gate.EXIT_DEPLOY_RED
+
+
+def test_no_deploy_run_for_commit_is_not_an_error(gate, monkeypatch):
+    # 改动未命中 deploy 的 paths 过滤：找不到 run，等 DEPLOY_APPEAR_S 后以 EXIT_OK 退出（不阻塞）
+    clock = iter([0, 0, 10_000])  # monotonic：appear 截止、首次比较、二次比较（已超时）
+    monkeypatch.setattr(gate, "gh_json", lambda *a: [])
+    monkeypatch.setattr(gate.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(gate.time, "sleep", lambda s: None)
+    assert gate.watch_deploy("r", "sha", 1) == gate.EXIT_OK
