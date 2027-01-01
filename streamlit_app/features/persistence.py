@@ -10,7 +10,7 @@ QuantInsight Pro - 持久化快照（QI-DL-012）与 qi_data.db 启动准备（Q
 设计要点
 - 默认完全关闭：``QI_PERSIST`` 未设置或为 ``none`` 时不做任何事，与今天行为一致。
 - ``QI_PERSIST=snapshot`` 时启用：entrypoint（scripts/prepare_db.py）在 ``streamlit run``
-  之前还原更新的快照；应用进程内后台线程周期快照；退出时尽力做末次快照。
+  之前还原更新的快照；应用进程内后台线程启动即拍 startup 基线快照并周期快照；退出时尽力做末次快照。
 - 快照单文件：对本地库开只读连接 ``backup()`` 到本地临时文件，转为 DELETE 日志模式
   （不依赖 -wal/-shm），再复制到持久卷 ``<name>.db.tmp`` → ``os.replace``，并写
   ``<name>.manifest.json``。
@@ -25,7 +25,7 @@ QuantInsight Pro - 持久化快照（QI-DL-012）与 qi_data.db 启动准备（Q
 =====================  ======  ======================================================
 QI_PERSIST             none    none=完全关闭；snapshot=启用（还原 + 周期快照 + 末次快照）
 QI_SNAP_DIR            (空)    快照目录；空则自动探测 /mnt/workspace/qi/snap
-QI_SNAP_INTERVAL       300     周期快照间隔（秒）
+QI_SNAP_INTERVAL       60      周期快照间隔（秒）
 QI_SNAP_INCLUDE_QI     0       1 时把 qi_data.db 也纳入快照（行情库默认继续镜像分发）
 =====================  ======  ======================================================
 """
@@ -170,10 +170,10 @@ def persistence_enabled() -> bool:
 
 def snap_interval() -> float:
     try:
-        v = float(os.environ.get("QI_SNAP_INTERVAL", "300"))
-        return v if v > 0 else 300.0
+        v = float(os.environ.get("QI_SNAP_INTERVAL", "60"))
+        return v if v > 0 else 60.0
     except ValueError:
-        return 300.0
+        return 60.0
 
 
 def include_qi_in_snapshot() -> bool:
@@ -556,7 +556,7 @@ def ensure_qi_data_db(db_path=None, gz_path=None, *, min_bytes: int = QI_DATA_MI
 # ============================================================================
 
 class SnapshotService:
-    """周期快照 + 末次快照。所有异常只记日志。"""
+    """启动基线快照 + 周期快照 + 末次快照。所有异常只记日志。"""
 
     def __init__(self, targets: Mapping[str, Path], snap_dir, interval: float,
                  final_budget: float = FINAL_SNAPSHOT_BUDGET_S):
@@ -585,6 +585,12 @@ class SnapshotService:
         self._stop.set()
 
     def _loop(self) -> None:
+        # 启动即拍基线（后台线程执行，不阻塞 Streamlit 脚本）：
+        # 缩小"首次周期快照前"的空窗，降低非优雅退出时的 RPO。
+        try:
+            self.snapshot_all("startup")
+        except Exception as e:  # pragma: no cover - 防御
+            logger.error("[persistence] 启动基线快照异常: %s", e)
         while not self._stop.wait(self.interval):
             try:
                 self.snapshot_all("periodic")
