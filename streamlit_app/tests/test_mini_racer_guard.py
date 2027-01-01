@@ -77,6 +77,7 @@ def test_singleton_per_thread_and_akshare_usage_pattern(closes):
 
 def test_thread_exit_closes_on_creator_then_foreign_gc_is_noop(closes):
     info = {}
+    go = threading.Event()
 
     def script_runner():  # Streamlit：一次脚本运行一个线程；akshare 调用抛异常后线程退出
         try:
@@ -89,24 +90,26 @@ def test_thread_exit_closes_on_creator_then_foreign_gc_is_noop(closes):
             info["holder"] = holder  # 让扫描线程之后能放手
             info["id"], info["ident"] = id(mr), threading.get_ident()
 
-    t = threading.Thread(target=script_runner)
-    t.start()
-    t.join()
-    # (2) 线程退出 → 在创建线程上、真正释放
-    mine = [c for c in closes if c[1] == info["id"]]
-    assert [(c[0], c[2], c[3]) for c in mine] == [(info["ident"], True, False)]
-
     def scanner():  # Streamlit 组件扫描线程：环只能靠循环 GC 回收
+        go.wait()
         info.pop("holder")
         gc.collect()
 
+    # 先起扫描线程再起创建线程：Linux 会立刻复用已退出线程的 ident（CI run 53106898046 实测），
+    # 若等创建线程退出后再起扫描线程，两者 get_ident() 相同，下面的线程归属断言就失真
     u = threading.Thread(target=scanner)
     u.start()
+    assert u.ident != threading.get_ident()
+    t = threading.Thread(target=script_runner)
+    t.start()
+    t.join()
+    # (2) 线程退出 → 在创建线程上、真正释放；此时扫描线程还没动
+    assert [(c[0], c[1], c[2], c[3]) for c in closes] == [(info["ident"], info["id"], True, False)]
+
+    go.set()
     u.join()
-    # (3) 环被异线程 GC 回收 → __del__ → close，但只能是空操作
-    theirs = [c for c in closes if c[1] == info["id"] and c[0] == u.ident]
-    assert len(theirs) == 1
-    assert theirs[0][2] is False and theirs[0][3] is True
+    # (3) 环被异线程 GC 回收 → __del__ → close，但只能是空操作（pending=False），且确实发生在扫描线程
+    assert [(c[0], c[1], c[2], c[3]) for c in closes[1:]] == [(u.ident, info["id"], False, True)]
 
 
 def test_context_kwarg_path_untouched(closes):
