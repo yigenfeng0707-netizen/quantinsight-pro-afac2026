@@ -709,6 +709,10 @@ def start_snapshot_service(targets=None, snap_dir=None, interval=None) -> Option
     global _SERVICE
     if not persistence_enabled():
         return None
+    # 容器日志可见性：root 默认 WARNING，本模块 INFO 行（"快照服务启动"、"snapshot_all reason=..."、
+    # "快照完成"）默认被过滤；调到 INFO 后可直接从容器日志核对 dirty/startup/periodic 是否触发。
+    if logger.level == logging.NOTSET or logger.level > logging.INFO:
+        logger.setLevel(logging.INFO)
     with _SERVICE_LOCK:
         if _SERVICE is not None:
             return _SERVICE
