@@ -21,6 +21,7 @@ import pandas as pd
 from sqlalchemy import text
 
 from db.repo.base import Repository
+from db.repo.meta import upsert as meta_upsert   # 写事务内刷 data_meta（同一连接）
 
 logger = logging.getLogger(__name__)
 
@@ -214,3 +215,402 @@ class MarketDataRepository(Repository):
             return json.loads(row["data_json"])
         except (json.JSONDecodeError, KeyError, TypeError):
             return None
+
+    # ==================================================================
+    # 写侧：全量替换 / 跳过已有日期追加 / 逐行 ON CONFLICT upsert
+    # 所有方法：BEGIN IMMEDIATE 单事务内"写数据 + 刷 data_meta"，失败 rollback + 记 ERROR + raise。
+    # legacy 把 _update_meta 放在独立事务里（数据已提交而 meta 过期的窗口），这里并入同一事务——终态相同、更安全。
+    # ==================================================================
+
+    # ---- 列映射（akshare 中文列 / Baostock·直连 API 英文列）----
+
+    _SPOT_COL_MAP = {
+        "代码": "code", "名称": "name", "最新价": "latest_price", "涨跌幅": "change_pct",
+        "市盈率-动态": "pe_ttm", "市净率": "pb", "总市值": "total_mv", "换手率": "turnover_rate",
+        "成交额": "amount", "60日涨跌幅": "change_pct_60d",
+    }
+    _SPOT_ENGLISH_OVERRIDES = {
+        "code": "code", "name": "name", "close": "latest_price", "latest_price": "latest_price",
+        "change_pct": "change_pct", "pctChg": "change_pct", "turnover_rate": "turnover_rate",
+        "turn": "turnover_rate", "amount": "amount", "total_mv": "total_mv",
+    }
+    _SPOT_COLS = ["code", "name", "latest_price", "change_pct", "pe_ttm", "pb",
+                  "total_mv", "turnover_rate", "amount", "change_pct_60d", "updated_at"]
+
+    _HISTORY_COL_MAP = {
+        "日期": "date", "开盘": "open", "收盘": "close", "最高": "high", "最低": "low",
+        "成交量": "volume", "成交额": "amount", "涨跌幅": "pct_change", "换手率": "turnover",
+        "date": "date", "open": "open", "close": "close", "high": "high", "low": "low",
+        "volume": "volume", "amount": "amount", "pct_change": "pct_change", "turnover": "turnover",
+    }
+    _HISTORY_COLS = ["code", "date", "open", "close", "high", "low", "volume", "amount", "pct_change", "turnover"]
+
+    _NORTHBOUND_COL_MAP = {"日期": "date", "当日净流入": "net_flow", "沪股通净流入": "sh_flow", "深股通净流入": "sz_flow"}
+    _NORTHBOUND_ALT_MAP = {"date": "date", "north_net": "net_flow", "sh_net": "sh_flow", "sz_net": "sz_flow"}
+    _NORTHBOUND_COLS = ["date", "net_flow", "sh_flow", "sz_flow"]
+
+    _SECTOR_COL_MAP = {"板块名称": "sector_name", "名称": "sector_name", "行业": "sector_name",
+                       "涨跌幅": "change_pct", "净流入": "net_flow", "主力净流入": "net_flow",
+                       "领涨股": "lead_stock", "领涨股票": "lead_stock"}
+    _SECTOR_ALT_MAP = {"sector_name": "sector_name", "change_pct": "change_pct", "net_amount": "net_flow", "lead_stock": "lead_stock"}
+    _SECTOR_COLS = ["sector_name", "change_pct", "net_flow", "lead_stock"]
+
+    _MARGIN_COL_MAP = {"日期": "date", "融资买入额": "buy_amount", "融资偿还额": "sell_amount", "融资余额": "balance"}
+    _MARGIN_ALT_MAP = {"date": "date", "buy_amount": "buy_amount", "sell_amount": "sell_amount", "balance": "balance"}
+    _MARGIN_COLS = ["date", "buy_amount", "sell_amount", "balance"]
+
+    _CONCEPT_COL_MAP = {"板块名称": "board_name", "名称": "board_name", "涨跌幅": "change_pct",
+                        "净流入": "net_flow", "主力净流入": "net_flow", "领涨股票": "lead_stock", "领涨股": "lead_stock"}
+    _CONCEPT_ALT_MAP = {"board_name": "board_name", "change_pct": "change_pct", "net_flow": "net_flow", "lead_stock": "lead_stock"}
+    _CONCEPT_COLS = ["board_name", "change_pct", "net_flow", "lead_stock"]
+
+    # ---- SQL ----
+
+    _UPSERT_SPOT_ROW_SQL = """INSERT INTO stock_spot (code, name, latest_price, change_pct, pe_ttm, pb,
+            total_mv, turnover_rate, amount, change_pct_60d, updated_at)
+        VALUES (:code, :name, :latest_price, :change_pct, :pe_ttm, :pb,
+            :total_mv, :turnover_rate, :amount, :change_pct_60d, :updated_at)
+        ON CONFLICT(code) DO UPDATE SET
+            name=excluded.name, latest_price=excluded.latest_price, change_pct=excluded.change_pct,
+            pe_ttm=excluded.pe_ttm, pb=excluded.pb, total_mv=excluded.total_mv,
+            turnover_rate=excluded.turnover_rate, amount=excluded.amount,
+            change_pct_60d=excluded.change_pct_60d, updated_at=excluded.updated_at"""
+
+    _UPSERT_HISTORY_SQL = """INSERT INTO stock_history (code, date, open, close, high, low, volume, amount, pct_change, turnover)
+        VALUES (:code, :date, :open, :close, :high, :low, :volume, :amount, :pct_change, :turnover)
+        ON CONFLICT(code, date) DO UPDATE SET
+            open=COALESCE(excluded.open, stock_history.open),
+            close=COALESCE(excluded.close, stock_history.close),
+            high=COALESCE(excluded.high, stock_history.high),
+            low=COALESCE(excluded.low, stock_history.low),
+            volume=COALESCE(excluded.volume, stock_history.volume),
+            amount=COALESCE(excluded.amount, stock_history.amount),
+            pct_change=COALESCE(excluded.pct_change, stock_history.pct_change),
+            turnover=COALESCE(excluded.turnover, stock_history.turnover)"""
+
+    _UPSERT_FUND_FLOW_SQL = """INSERT INTO fund_flow (date, main_flow, retail_flow, north_flow)
+        VALUES (:date, :main_flow, :retail_flow, :north_flow)
+        ON CONFLICT(date) DO UPDATE SET
+            main_flow=excluded.main_flow, retail_flow=excluded.retail_flow, north_flow=excluded.north_flow"""
+
+    _UPSERT_MARGIN_SQL = """INSERT INTO margin_trading (date, buy_amount, sell_amount, balance)
+        VALUES (:date, :buy_amount, :sell_amount, :balance)
+        ON CONFLICT(date) DO UPDATE SET
+            buy_amount=excluded.buy_amount, sell_amount=excluded.sell_amount, balance=excluded.balance"""
+
+    _UPSERT_BREADTH_SQL = """INSERT INTO market_breadth (date, limit_up, limit_down, up_count, down_count, flat_count, total)
+        VALUES (:date, :limit_up, :limit_down, :up_count, :down_count, :flat_count, :total)
+        ON CONFLICT(date) DO UPDATE SET
+            limit_up=excluded.limit_up, limit_down=excluded.limit_down, up_count=excluded.up_count,
+            down_count=excluded.down_count, flat_count=excluded.flat_count, total=excluded.total"""
+
+    _UPSERT_MACRO_SNAPSHOT_SQL = """INSERT INTO macro_snapshot (date, data_json, updated_at)
+        VALUES (:date, :data_json, :updated_at)
+        ON CONFLICT(date) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at"""
+
+    _UPSERT_MACRO_INDICES_SQL = """INSERT INTO macro_indices (date, indicator_name, value)
+        VALUES (:date, :indicator_name, :value)
+        ON CONFLICT(date, indicator_name) DO UPDATE SET value=excluded.value"""
+
+    # ---- 纯函数：列映射 / 清洗（无 IO，便于测试）----
+
+    @staticmethod
+    def _map_columns(df: pd.DataFrame, col_map: dict, alt_map: Optional[dict] = None,
+                     required: Optional[list] = None, *, fill_missing: bool = False,
+                     allow_override: bool = True) -> pd.DataFrame:
+        """按 ``col_map``（中文列优先）映射，未命中则试 ``alt_map``；``fill_missing`` 把 required 里缺的列补 None。
+        ``allow_override=False``：同一目标列只取第一次命中的源列（历史 upsert_stock_history 语义）。"""
+        write_df = pd.DataFrame()
+        mapped = False
+        for src, dst in col_map.items():
+            if src in df.columns and (allow_override or dst not in write_df.columns):
+                write_df[dst] = df[src].values
+                mapped = True
+        if not mapped and alt_map:
+            for src, dst in alt_map.items():
+                if src in df.columns and (allow_override or dst not in write_df.columns):
+                    write_df[dst] = df[src].values
+        if fill_missing:
+            for col in required or []:
+                if col not in write_df.columns:
+                    write_df[col] = None
+        return write_df
+
+    @classmethod
+    def build_spot_frame(cls, df: pd.DataFrame, *, now: str, strict: bool) -> Optional[pd.DataFrame]:
+        """akshare / Baostock 原始列 → stock_spot 写入列。``strict``（全量替换路径）：代码 6 位数字、最新价 >0、
+        名称 ≥2 字；非 strict（增量 upsert 路径）：只过滤代码与最新价。清洗后为空 → None。"""
+        write_df = cls._map_columns(df, cls._SPOT_COL_MAP, fill_missing=True, required=cls._SPOT_COLS, allow_override=False)
+        for src, dst in cls._SPOT_ENGLISH_OVERRIDES.items():
+            if src in df.columns:
+                write_df[dst] = df[src].values
+        write_df["updated_at"] = now
+        if "code" in write_df.columns:
+            write_df = write_df[write_df["code"].astype(str).str.match(r"^\d{6}$", na=False)]
+        if "latest_price" in write_df.columns:
+            write_df = write_df[write_df["latest_price"].notna() & (write_df["latest_price"] > 0)]
+        if strict and "name" in write_df.columns:
+            write_df = write_df[write_df["name"].notna() & (write_df["name"].astype(str).str.len() >= 2)]
+        return None if write_df.empty else write_df
+
+    @classmethod
+    def build_history_rows(cls, code: str, df: pd.DataFrame) -> list:
+        """OHLCV DataFrame → 参数字典列表（NaN/NA/None → None，sqlite3 不能绑定 pd.NA）。"""
+        write_df = cls._map_columns(df, cls._HISTORY_COL_MAP, fill_missing=True, required=cls._HISTORY_COLS, allow_override=False)
+        write_df["code"] = code
+        if "date" in write_df.columns:
+            write_df["date"] = write_df["date"].astype(str)
+        rows = []
+        for r in write_df[cls._HISTORY_COLS].itertuples(index=False, name=None):
+            rows.append({c: (None if pd.isna(v) else v) for c, v in zip(cls._HISTORY_COLS, r)})
+        return rows
+
+    @staticmethod
+    def _records(df: pd.DataFrame, cols: list) -> list:
+        """DataFrame → [{col: val}]，NaN → None。"""
+        return [{c: (None if pd.isna(v) else v) for c, v in zip(cols, r)}
+                for r in df[cols].itertuples(index=False, name=None)]
+
+    # ---- 行情 ----
+
+    def upsert_stock_spot(self, df: Optional[pd.DataFrame], *, now: Optional[str] = None) -> int:
+        """批量写入全 A 股实时行情（**全量替换**）。A6：DELETE + data_meta + 写入同一事务。空 / 清洗后为空 → 0。"""
+        if df is None or df.empty:
+            logger.warning("upsert_stock_spot: 空数据, 跳过")
+            return 0
+        write_df = self.build_spot_frame(df, now=now or _now_iso(), strict=True)
+        if write_df is None:
+            logger.warning("upsert_stock_spot: 清洗后无有效数据, 跳过")
+            return 0
+        try:
+            with self.write() as conn:
+                conn.execute(text("DELETE FROM stock_spot"))
+                meta_upsert(conn, "stock_spot", len(write_df))
+                write_df[self._SPOT_COLS].to_sql("stock_spot", conn, if_exists="append", index=False)
+            logger.info("upsert_stock_spot: 写入 %d 行", len(write_df))
+            return len(write_df)
+        except Exception as e:
+            logger.error("upsert_stock_spot 失败: %s", e)
+            raise
+
+    def upsert_stock_spot_rows(self, df: Optional[pd.DataFrame], source: str = "qveris", *,
+                               now: Optional[str] = None) -> int:
+        """按行 upsert 实时行情（不清空全表），供 QVeris 等重点标的增量更新；data_meta 写表级 COUNT(*)。"""
+        if df is None or df.empty:
+            return 0
+        write_df = self.build_spot_frame(df, now=now or _now_iso(), strict=False)
+        if write_df is None:
+            return 0
+        payload = self._records(write_df, self._SPOT_COLS)
+        try:
+            with self.write() as conn:
+                conn.execute(text(self._UPSERT_SPOT_ROW_SQL), payload)
+                meta_upsert(conn, "stock_spot", int(conn.execute(text("SELECT COUNT(*) FROM stock_spot")).scalar()), source)
+            logger.info("upsert_stock_spot_rows: 更新 %d 行 (source=%s)", len(payload), source)
+            return len(payload)
+        except Exception as e:
+            logger.error("upsert_stock_spot_rows 失败: %s", e)
+            raise
+
+    def upsert_stock_history(self, code: str, df: Optional[pd.DataFrame]) -> int:
+        """写入个股历史行情（A7：executemany 真正 upsert，``ON CONFLICT(code, date) DO UPDATE`` + COALESCE 不擦旧值）；
+        data_meta 写表级 COUNT(*)（A2），与写入同一事务。"""
+        if df is None or df.empty:
+            return 0
+        rows = self.build_history_rows(code, df)
+        try:
+            with self.write() as conn:
+                conn.execute(text(self._UPSERT_HISTORY_SQL), rows)
+                meta_upsert(conn, "stock_history", int(conn.execute(text("SELECT COUNT(*) FROM stock_history")).scalar()))
+            logger.info("upsert_stock_history (%s): upsert %d 行", code, len(rows))
+            return len(rows)
+        except Exception as e:
+            logger.error("upsert_stock_history 失败 (%s): %s", code, e)
+            raise
+
+    # ---- 北向 / 板块 / 两融 ----
+
+    def upsert_northbound_flow(self, df: Optional[pd.DataFrame]) -> int:
+        """追加北向资金（跳过已有日期）；data_meta 写表级 COUNT(*)。"""
+        if df is None or df.empty:
+            return 0
+        write_df = self._map_columns(df, self._NORTHBOUND_COL_MAP, self._NORTHBOUND_ALT_MAP,
+                                     fill_missing=True, required=self._NORTHBOUND_COLS)
+        write_df["date"] = write_df["date"].astype(str)
+        try:
+            with self.write() as conn:
+                existing = {r[0] for r in conn.execute(text("SELECT date FROM northbound_flow")).all()}
+                new_rows = write_df[~write_df["date"].isin(existing)]
+                if new_rows.empty:
+                    logger.debug("upsert_northbound_flow: 无新数据")
+                    return 0
+                new_rows[self._NORTHBOUND_COLS].to_sql("northbound_flow", conn, if_exists="append", index=False)
+                meta_upsert(conn, "northbound_flow", int(conn.execute(text("SELECT COUNT(*) FROM northbound_flow")).scalar()))
+            logger.info("upsert_northbound_flow: 追加 %d 行", len(new_rows))
+            return len(new_rows)
+        except Exception as e:
+            logger.error("upsert_northbound_flow 失败: %s", e)
+            raise
+
+    def upsert_sector_flow(self, df: Optional[pd.DataFrame], *, today: Optional[str] = None) -> int:
+        """替换今日板块资金流。A6：DELETE(今日) + data_meta + 写入同一事务（meta = 表级已有 + 本次）。"""
+        if df is None or df.empty:
+            return 0
+        today = today or _today()
+        write_df = self._map_columns(df, self._SECTOR_COL_MAP, self._SECTOR_ALT_MAP,
+                                     fill_missing=True, required=self._SECTOR_COLS)
+        write_df["date"] = today
+        write_df = write_df[write_df["sector_name"].notna() & (write_df["sector_name"].astype(str).str.strip() != "")]
+        if write_df.empty:
+            logger.warning("upsert_sector_flow: 无有效板块名称，跳过")
+            return 0
+        cols = ["date"] + self._SECTOR_COLS
+        try:
+            with self.write() as conn:
+                conn.execute(text("DELETE FROM sector_flow WHERE date = :d"), {"d": today})
+                total = int(conn.execute(text("SELECT COUNT(*) FROM sector_flow")).scalar())
+                meta_upsert(conn, "sector_flow", total + len(write_df))
+                write_df[cols].to_sql("sector_flow", conn, if_exists="append", index=False)
+            logger.info("upsert_sector_flow: 写入 %d 行 (日期: %s)", len(write_df), today)
+            return len(write_df)
+        except Exception as e:
+            logger.error("upsert_sector_flow 失败: %s", e)
+            raise
+
+    def upsert_margin_trading(self, df: Optional[pd.DataFrame]) -> int:
+        """写入融资融券（``ON CONFLICT(date)`` 覆盖）；date 截到 10 位，空日期跳过；data_meta 写表级 COUNT(*)。"""
+        if df is None or df.empty:
+            return 0
+        write_df = self._map_columns(df, self._MARGIN_COL_MAP, self._MARGIN_ALT_MAP,
+                                     fill_missing=True, required=self._MARGIN_COLS)
+        write_df["date"] = write_df["date"].astype(str).str[:10]
+        payload = [r for r in self._records(write_df, self._MARGIN_COLS) if r["date"]]
+        try:
+            with self.write() as conn:
+                if payload:
+                    conn.execute(text(self._UPSERT_MARGIN_SQL), payload)
+                meta_upsert(conn, "margin_trading", int(conn.execute(text("SELECT COUNT(*) FROM margin_trading")).scalar()))
+            logger.info("upsert_margin_trading: upsert %d 行", len(write_df))
+            return len(payload)
+        except Exception as e:
+            logger.error("upsert_margin_trading 失败: %s", e)
+            raise
+
+    # ---- 宏观 / 板块 / 宽度 ----
+
+    def upsert_fund_flow(self, data: Optional[dict]) -> int:
+        """``{date: {main_flow, retail_flow, north_flow}}`` upsert；data_meta 写表级 COUNT(*)。"""
+        if not data:
+            return 0
+        payload = [{"date": str(d), "main_flow": v.get("main_flow"), "retail_flow": v.get("retail_flow"),
+                    "north_flow": v.get("north_flow")} for d, v in data.items()]
+        try:
+            with self.write() as conn:
+                conn.execute(text(self._UPSERT_FUND_FLOW_SQL), payload)
+                meta_upsert(conn, "fund_flow", int(conn.execute(text("SELECT COUNT(*) FROM fund_flow")).scalar()))
+            logger.info("upsert_fund_flow: 写入 %d 条", len(payload))
+            return len(payload)
+        except Exception as e:
+            logger.error("upsert_fund_flow 失败: %s", e)
+            raise
+
+    def upsert_concept_board(self, df: Optional[pd.DataFrame], source: str = "akshare", *,
+                             today: Optional[str] = None) -> int:
+        """替换今日概念板块。A6：DELETE(今日) + data_meta + 写入同一事务。"""
+        if df is None or df.empty:
+            return 0
+        today = today or _today()
+        write_df = self._map_columns(df, self._CONCEPT_COL_MAP, self._CONCEPT_ALT_MAP,
+                                     fill_missing=True, required=self._CONCEPT_COLS)
+        write_df["date"] = today
+        write_df = write_df[write_df["board_name"].notna() & (write_df["board_name"].astype(str).str.strip() != "")]
+        if write_df.empty:
+            logger.warning("upsert_concept_board: 无有效板块名称，跳过")
+            return 0
+        cols = ["date"] + self._CONCEPT_COLS
+        try:
+            with self.write() as conn:
+                conn.execute(text("DELETE FROM concept_board WHERE date = :d"), {"d": today})
+                total = int(conn.execute(text("SELECT COUNT(*) FROM concept_board")).scalar())
+                meta_upsert(conn, "concept_board", total + len(write_df), source)
+                write_df[cols].to_sql("concept_board", conn, if_exists="append", index=False)
+            logger.info("upsert_concept_board: 写入 %d 行 (日期: %s)", len(write_df), today)
+            return len(write_df)
+        except Exception as e:
+            logger.error("upsert_concept_board 失败: %s", e)
+            raise
+
+    def upsert_market_breadth(self, stats: Optional[dict], source: str = "computed", *,
+                              today: Optional[str] = None) -> int:
+        """写入/更新当日市场宽度（一行）；data_meta 固定写 1（历史语义）。"""
+        if not stats:
+            return 0
+        today = today or _today()
+        payload = {"date": today, "limit_up": stats.get("limit_up"), "limit_down": stats.get("limit_down"),
+                   "up_count": stats.get("up"), "down_count": stats.get("down"),
+                   "flat_count": stats.get("flat"), "total": stats.get("total")}
+        try:
+            with self.write() as conn:
+                conn.execute(text(self._UPSERT_BREADTH_SQL), payload)
+                meta_upsert(conn, "market_breadth", 1, source)
+            logger.info("upsert_market_breadth: 完成 (%s)", today)
+            return 1
+        except Exception as e:
+            logger.error("upsert_market_breadth 失败: %s", e)
+            raise
+
+    def upsert_macro_snapshot(self, data: Optional[dict], source: str = "akshare", *,
+                              today: Optional[str] = None, now: Optional[str] = None) -> int:
+        """写入宏观快照 JSON（当日 upsert）；data_meta 固定写 1（历史语义）。"""
+        if not data:
+            return 0
+        today = today or _today()
+        payload = {"date": today, "data_json": json.dumps(data, ensure_ascii=False, default=str), "updated_at": now or _now_iso()}
+        try:
+            with self.write() as conn:
+                conn.execute(text(self._UPSERT_MACRO_SNAPSHOT_SQL), payload)
+                meta_upsert(conn, "macro_snapshot", 1, source)
+            logger.info("upsert_macro_snapshot: 完成 (%s)", today)
+            return 1
+        except Exception as e:
+            logger.error("upsert_macro_snapshot 失败: %s", e)
+            raise
+
+    def upsert_macro_indices(self, data: Optional[dict], *, today: Optional[str] = None) -> int:
+        """写入宏观指数：``{indicator_name: {date: value}}`` 或 ``{indicator_name: value}``（当日）；data_meta 写表级 COUNT(*)。"""
+        if not data:
+            return 0
+        payload = []
+        for key, val in data.items():
+            if isinstance(val, dict):
+                for date_str, value in val.items():
+                    if value is not None:
+                        try:
+                            payload.append({"date": str(date_str), "indicator_name": key, "value": float(value)})
+                        except (ValueError, TypeError):
+                            pass
+            elif isinstance(val, (int, float)):
+                try:
+                    payload.append({"date": today or _today(), "indicator_name": key, "value": float(val)})
+                except (ValueError, TypeError):
+                    pass
+        if not payload:
+            logger.warning("upsert_macro_indices: 无有效数据")
+            return 0
+        try:
+            with self.write() as conn:
+                conn.execute(text(self._UPSERT_MACRO_INDICES_SQL), payload)
+                meta_upsert(conn, "macro_indices", int(conn.execute(text("SELECT COUNT(*) FROM macro_indices")).scalar()))
+            logger.info("upsert_macro_indices: 写入 %d 条指标", len(payload))
+            return len(payload)
+        except Exception as e:
+            logger.error("upsert_macro_indices 失败: %s", e)
+            raise
+
+
+def _now_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")

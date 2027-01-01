@@ -22,14 +22,12 @@ License: MIT
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sqlite3
 import threading
 import warnings
 from dataclasses import replace
-from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -461,23 +459,14 @@ class QIDataDB:
     # 通用工具
     # ------------------------------------------------------------------
 
-    def _now_iso(self) -> str:
-        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
     @staticmethod
     def _write_meta(conn: sqlite3.Connection, table_name: str, row_count: int, source: str = "akshare"):
-        """在 **给定连接的当前事务内** upsert data_meta（不 commit；供 A6 原子写路径复用）。
+        """在 **给定裸连接的当前事务内** upsert data_meta（不 commit）。
 
-        SQL 与 ``MetaRepository`` 共用 ``UPSERT_META_SQL``（``:name`` 参数，裸 sqlite3 连接原生支持），
-        迁移期不出现两份语义；调用方仍是其它 upsert 事务里的裸连接，故不走仓库的 ``write()``。
+        生产写路径自 QI-DL-032 起全部走 ``MetaRepository`` / ``MarketDataRepository``（事务内调 ``db.repo.meta.upsert``）；
+        本助手保留给仍持有裸 sqlite3 连接的调用方（A6 原子性测试用），与仓库共用 ``UPSERT_META_SQL``（``:name`` 参数）。
         """
         conn.execute(UPSERT_META_SQL, meta_params(table_name, row_count, source))
-
-    def _update_meta(self, table_name: str, row_count: int, source: str = "akshare"):
-        """更新 data_meta 表（独立事务）"""
-        conn = self._thread_conn()
-        self._write_meta(conn, table_name, row_count, source)
-        conn.commit()
 
     def refresh_meta(self, table_name: str, source: str = "akshare") -> int:
         """按表级 ``COUNT(*)`` 刷新 data_meta.row_count（A2：row_count 必须是表级总数，不能用单只股票行数）
@@ -561,248 +550,25 @@ class QIDataDB:
     # ==================================================================
 
     def upsert_stock_spot(self, df: pd.DataFrame):
-        """批量写入全A股实时行情 (全量替换)
+        """批量写入全A股实时行情（**全量替换**；门面 → ``MarketDataRepository.upsert_stock_spot``；失败抛出）
 
         Args:
             df: 包含 akshare stock_zh_a_spot_em 原始列的 DataFrame
         """
-        if df is None or df.empty:
-            logger.warning("upsert_stock_spot: 空数据, 跳过")
-            return
-
-        now = self._now_iso()
-
-        # 列映射: akshare 列名 → 数据库列名
-        col_map = {
-            "代码": "code",
-            "名称": "name",
-            "最新价": "latest_price",
-            "涨跌幅": "change_pct",
-            "市盈率-动态": "pe_ttm",
-            "市净率": "pb",
-            "总市值": "total_mv",
-            "换手率": "turnover_rate",
-            "成交额": "amount",
-            "60日涨跌幅": "change_pct_60d",
-        }
-
-        # 构建写入 DataFrame
-        write_df = pd.DataFrame()
-        for src_col, dst_col in col_map.items():
-            if src_col in df.columns:
-                write_df[dst_col] = df[src_col].values
-            else:
-                write_df[dst_col] = None
-
-        # Baostock / 直连 API 英文列名兼容
-        for src_col, dst_col in {
-            "code": "code", "name": "name", "close": "latest_price",
-            "latest_price": "latest_price", "change_pct": "change_pct",
-            "pctChg": "change_pct",
-            "turnover_rate": "turnover_rate", "turn": "turnover_rate",
-            "amount": "amount", "total_mv": "total_mv",
-        }.items():
-            if src_col in df.columns:
-                write_df[dst_col] = df[src_col].values
-
-        write_df["updated_at"] = now
-
-        # 数据清洗: 过滤无效数据
-        # 1. 代码必须为 6 位数字
-        if "code" in write_df.columns:
-            write_df = write_df[write_df["code"].astype(str).str.match(r"^\d{6}$", na=False)]
-        # 2. 最新价必须 > 0
-        if "latest_price" in write_df.columns:
-            write_df = write_df[
-                write_df["latest_price"].notna() &
-                (write_df["latest_price"] > 0)
-            ]
-        # 3. 名称不能为空或单字符 (脏数据)
-        if "name" in write_df.columns:
-            write_df = write_df[
-                write_df["name"].notna() &
-                (write_df["name"].astype(str).str.len() >= 2)
-            ]
-
-        if write_df.empty:
-            logger.warning("upsert_stock_spot: 清洗后无有效数据, 跳过")
-            return
-
-        # 全量替换: 先清空再写入
-        # A6：DELETE + to_sql + data_meta 在**同一事务**——meta 先于 to_sql 写入（pandas 的 to_sql
-        # 结束时 commit；中途抛错则 rollback），任何一步失败都不会留下"表已清空 / 行数已变而 meta 过期"。
-        try:
-            with self.transaction() as conn:
-                conn.execute("DELETE FROM stock_spot")
-                self._write_meta(conn, "stock_spot", len(write_df))
-                write_df.to_sql("stock_spot", conn, if_exists="append", index=False)
-            logger.info("upsert_stock_spot: 写入 %d 行", len(write_df))
-        except Exception as e:
-            logger.error("upsert_stock_spot 失败: %s", e)
-            raise
+        self._market.upsert_stock_spot(df)
 
     def upsert_stock_spot_rows(self, df: pd.DataFrame, source: str = "qveris"):
-        """按行 upsert 实时行情 (不清空全表), 供 QVeris 等重点标的增量更新"""
-        if df is None or df.empty:
-            return
-
-        now = self._now_iso()
-        conn = self._thread_conn()
-
-        col_map = {
-            "代码": "code",
-            "名称": "name",
-            "最新价": "latest_price",
-            "涨跌幅": "change_pct",
-            "市盈率-动态": "pe_ttm",
-            "市净率": "pb",
-            "总市值": "total_mv",
-            "换手率": "turnover_rate",
-            "成交额": "amount",
-            "60日涨跌幅": "change_pct_60d",
-        }
-
-        write_df = pd.DataFrame()
-        for src_col, dst_col in col_map.items():
-            if src_col in df.columns:
-                write_df[dst_col] = df[src_col].values
-            else:
-                write_df[dst_col] = None
-
-        for src_col, dst_col in {
-            "code": "code", "name": "name", "close": "latest_price",
-            "latest_price": "latest_price", "change_pct": "change_pct",
-            "turnover_rate": "turnover_rate",
-            "amount": "amount", "total_mv": "total_mv",
-        }.items():
-            if src_col in df.columns:
-                write_df[dst_col] = df[src_col].values
-
-        write_df["updated_at"] = now
-
-        if "code" in write_df.columns:
-            write_df = write_df[write_df["code"].astype(str).str.match(r"^\d{6}$", na=False)]
-        if "latest_price" in write_df.columns:
-            write_df = write_df[
-                write_df["latest_price"].notna() & (write_df["latest_price"] > 0)
-            ]
-        if write_df.empty:
-            return
-
-        sql = """
-            INSERT INTO stock_spot (
-                code, name, latest_price, change_pct, pe_ttm, pb,
-                total_mv, turnover_rate, amount, change_pct_60d, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(code) DO UPDATE SET
-                name=excluded.name,
-                latest_price=excluded.latest_price,
-                change_pct=excluded.change_pct,
-                pe_ttm=excluded.pe_ttm,
-                pb=excluded.pb,
-                total_mv=excluded.total_mv,
-                turnover_rate=excluded.turnover_rate,
-                amount=excluded.amount,
-                change_pct_60d=excluded.change_pct_60d,
-                updated_at=excluded.updated_at
-        """
-        try:
-            for row in write_df.itertuples(index=False):
-                conn.execute(sql, tuple(row))
-            conn.commit()
-            cur = conn.execute("SELECT COUNT(*) FROM stock_spot")
-            count = cur.fetchone()[0]
-            self._update_meta("stock_spot", count, source=source)
-            logger.info("upsert_stock_spot_rows: 更新 %d 行 (source=%s)", len(write_df), source)
-        except Exception as e:
-            conn.rollback()
-            logger.error("upsert_stock_spot_rows 失败: %s", e)
-            raise
-
-    _UPSERT_STOCK_HISTORY_SQL = """
-        INSERT INTO stock_history (code, date, open, close, high, low, volume, amount, pct_change, turnover)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(code, date) DO UPDATE SET
-            open=COALESCE(excluded.open, stock_history.open),
-            close=COALESCE(excluded.close, stock_history.close),
-            high=COALESCE(excluded.high, stock_history.high),
-            low=COALESCE(excluded.low, stock_history.low),
-            volume=COALESCE(excluded.volume, stock_history.volume),
-            amount=COALESCE(excluded.amount, stock_history.amount),
-            pct_change=COALESCE(excluded.pct_change, stock_history.pct_change),
-            turnover=COALESCE(excluded.turnover, stock_history.turnover)
-    """
-    _HISTORY_COLS = ["code", "date", "open", "close", "high", "low", "volume", "amount", "pct_change", "turnover"]
+        """按行 upsert 实时行情 (不清空全表), 供 QVeris 等重点标的增量更新（门面 → ``MarketDataRepository``）"""
+        self._market.upsert_stock_spot_rows(df, source)
 
     def upsert_stock_history(self, code: str, df: pd.DataFrame):
-        """写入个股历史行情（A7：executemany 真正 upsert）
-
-        - 不再把该 code 已有日期读进 Python set 再 ``to_sql(append)``：并发写入时第二个写入者会
-          IntegrityError；现在由 SQLite 在单个 ``BEGIN IMMEDIATE`` 事务内 ``ON CONFLICT(code, date)
-          DO UPDATE``，两个写入者都成功（同日期后者覆盖前者的新值）。
-        - 已有日期若新值为 NULL 则保留旧值（COALESCE），不擦除已缓存数据。
-        - data_meta.stock_history 写**表级** COUNT(*)（A2：row_count 不得用单只股票行数），与写入同一事务。
+        """写入个股历史行情（A7：executemany 真正 upsert，COALESCE 不擦旧值；门面 → ``MarketDataRepository``）
 
         Args:
             code: 股票代码
             df: 包含 OHLCV 数据的 DataFrame
         """
-        if df is None or df.empty:
-            return
-
-        # V3.11: 同时支持中文和英文列名映射
-        col_map = {
-            # 中文列名 (akshare 东方财富源)
-            "日期": "date",
-            "开盘": "open",
-            "收盘": "close",
-            "最高": "high",
-            "最低": "low",
-            "成交量": "volume",
-            "成交额": "amount",
-            "涨跌幅": "pct_change",
-            "换手率": "turnover",
-            # 英文列名 (Baostock / akshare 新浪源)
-            "date": "date",
-            "open": "open",
-            "close": "close",
-            "high": "high",
-            "low": "low",
-            "volume": "volume",
-            "amount": "amount",
-            "pct_change": "pct_change",
-            "turnover": "turnover",
-        }
-
-        write_df = pd.DataFrame()
-        for src_col, dst_col in col_map.items():
-            if src_col in df.columns and dst_col not in write_df.columns:
-                write_df[dst_col] = df[src_col].values
-        # 确保所有必要列都存在
-        for col in self._HISTORY_COLS:
-            if col not in write_df.columns:
-                write_df[col] = None
-        write_df["code"] = code
-
-        # 确保日期为字符串
-        if "date" in write_df.columns:
-            write_df["date"] = write_df["date"].astype(str)
-
-        # NaN / NA / None → NULL（sqlite3 不能绑定 pd.NA）
-        rows = [
-            tuple(None if pd.isna(v) else v for v in r)
-            for r in write_df[self._HISTORY_COLS].itertuples(index=False, name=None)
-        ]
-
-        try:
-            with self.transaction() as conn:
-                conn.executemany(self._UPSERT_STOCK_HISTORY_SQL, rows)
-                total = conn.execute("SELECT COUNT(*) FROM stock_history").fetchone()[0]
-                self._write_meta(conn, "stock_history", int(total))
-            logger.info("upsert_stock_history (%s): upsert %d 行", code, len(rows))
-        except Exception as e:
-            logger.error("upsert_stock_history 失败 (%s): %s", code, e)
-            raise
+        self._market.upsert_stock_history(code, df)
 
     def upsert_stock_profile(self, code: str, data_json: str):
         """写入/更新个股基本信息（门面 → ``FundamentalsRepository.upsert_profile``；失败抛出）"""
@@ -867,434 +633,56 @@ class QIDataDB:
         return self._fundamentals.get_financials(code, metric_keys, limit)
 
     def upsert_northbound_flow(self, df: pd.DataFrame):
-        """追加写入北向资金数据 (跳过重复日期)
+        """追加写入北向资金数据 (跳过重复日期；门面 → ``MarketDataRepository``；失败抛出)
 
         Args:
             df: 包含北向资金数据的 DataFrame
         """
-        if df is None or df.empty:
-            return
-
-        conn = self._thread_conn()
-
-        col_map = {
-            "日期": "date",
-            "当日净流入": "net_flow",
-            "沪股通净流入": "sh_flow",
-            "深股通净流入": "sz_flow",
-        }
-
-        # 也尝试英文名映射
-        alt_col_map = {
-            "date": "date",
-            "north_net": "net_flow",
-            "sh_net": "sh_flow",
-            "sz_net": "sz_flow",
-        }
-
-        write_df = pd.DataFrame()
-        mapped = False
-        for src_col, dst_col in col_map.items():
-            if src_col in df.columns:
-                write_df[dst_col] = df[src_col].values
-                mapped = True
-
-        if not mapped:
-            for src_col, dst_col in alt_col_map.items():
-                if src_col in df.columns:
-                    write_df[dst_col] = df[src_col].values
-
-        # 确保必要的列存在
-        for col in ["date", "net_flow", "sh_flow", "sz_flow"]:
-            if col not in write_df.columns:
-                write_df[col] = None
-
-        if "date" in write_df.columns:
-            write_df["date"] = write_df["date"].astype(str)
-
-        try:
-            existing = conn.execute("SELECT date FROM northbound_flow").fetchall()
-            existing_dates = {row["date"] for row in existing}
-
-            new_rows = write_df[~write_df["date"].isin(existing_dates)]
-            if new_rows.empty:
-                logger.debug("upsert_northbound_flow: 无新数据")
-                return
-
-            new_rows[["date", "net_flow", "sh_flow", "sz_flow"]].to_sql(
-                "northbound_flow", conn, if_exists="append", index=False
-            )
-            conn.commit()
-
-            total = conn.execute("SELECT COUNT(*) as cnt FROM northbound_flow").fetchone()["cnt"]
-            self._update_meta("northbound_flow", total)
-            logger.info("upsert_northbound_flow: 追加 %d 行", len(new_rows))
-        except Exception as e:
-            conn.rollback()
-            logger.error("upsert_northbound_flow 失败: %s", e)
-            raise
+        self._market.upsert_northbound_flow(df)
 
     def upsert_sector_flow(self, df: pd.DataFrame):
-        """替换今日板块资金流数据
+        """替换今日板块资金流数据（A6 同事务；门面 → ``MarketDataRepository``）
 
         Args:
             df: 包含板块资金流数据的 DataFrame
         """
-        if df is None or df.empty:
-            return
-
-        today = datetime.now().strftime("%Y-%m-%d")
-
-        col_map = {
-            "板块名称": "sector_name",
-            "名称": "sector_name",
-            "行业": "sector_name",
-            "涨跌幅": "change_pct",
-            "净流入": "net_flow",
-            "主力净流入": "net_flow",
-            "领涨股": "lead_stock",
-            "领涨股票": "lead_stock",
-        }
-
-        alt_col_map = {
-            "sector_name": "sector_name",
-            "change_pct": "change_pct",
-            "net_amount": "net_flow",
-            "lead_stock": "lead_stock",
-        }
-
-        write_df = pd.DataFrame()
-        mapped = False
-        for src_col, dst_col in col_map.items():
-            if src_col in df.columns:
-                write_df[dst_col] = df[src_col].values
-                mapped = True
-
-        if not mapped:
-            for src_col, dst_col in alt_col_map.items():
-                if src_col in df.columns:
-                    write_df[dst_col] = df[src_col].values
-
-        for col in ["sector_name", "change_pct", "net_flow", "lead_stock"]:
-            if col not in write_df.columns:
-                write_df[col] = None
-
-        write_df["date"] = today
-        write_df = write_df[
-            write_df["sector_name"].notna()
-            & (write_df["sector_name"].astype(str).str.strip() != "")
-        ]
-        if write_df.empty:
-            logger.warning("upsert_sector_flow: 无有效板块名称，跳过")
-            return
-
-        # A6：DELETE(今日) + data_meta + to_sql 同一事务（meta 先写、to_sql 结束时 commit、失败则整体 rollback）
-        try:
-            with self.transaction() as conn:
-                conn.execute("DELETE FROM sector_flow WHERE date = ?", (today,))
-                total = conn.execute("SELECT COUNT(*) as cnt FROM sector_flow").fetchone()["cnt"]
-                self._write_meta(conn, "sector_flow", int(total) + len(write_df))
-                write_df[["date", "sector_name", "change_pct", "net_flow", "lead_stock"]].to_sql(
-                    "sector_flow", conn, if_exists="append", index=False
-                )
-            logger.info("upsert_sector_flow: 写入 %d 行 (日期: %s)", len(write_df), today)
-        except Exception as e:
-            logger.error("upsert_sector_flow 失败: %s", e)
-            raise
+        self._market.upsert_sector_flow(df)
 
     def upsert_fund_flow(self, data: dict):
-        """写入/更新资金流向数据
+        """写入/更新资金流向数据（门面 → ``MarketDataRepository``）
 
         Args:
             data: {date: {main_flow, retail_flow, north_flow}, ...}
         """
-        if not data:
-            return
-
-        conn = self._thread_conn()
-        now = self._now_iso()
-
-        try:
-            for date_str, values in data.items():
-                conn.execute(
-                    """INSERT INTO fund_flow (date, main_flow, retail_flow, north_flow)
-                       VALUES (?, ?, ?, ?)
-                       ON CONFLICT(date) DO UPDATE SET
-                           main_flow=excluded.main_flow,
-                           retail_flow=excluded.retail_flow,
-                           north_flow=excluded.north_flow
-                    """,
-                    (
-                        str(date_str),
-                        values.get("main_flow"),
-                        values.get("retail_flow"),
-                        values.get("north_flow"),
-                    ),
-                )
-            conn.commit()
-
-            total = conn.execute("SELECT COUNT(*) as cnt FROM fund_flow").fetchone()["cnt"]
-            self._update_meta("fund_flow", total)
-            logger.info("upsert_fund_flow: 写入 %d 条", len(data))
-        except Exception as e:
-            conn.rollback()
-            logger.error("upsert_fund_flow 失败: %s", e)
-            raise
+        self._market.upsert_fund_flow(data)
 
     def upsert_margin_trading(self, df: pd.DataFrame):
-        """追加写入融资融券数据 (跳过重复日期)
+        """写入融资融券数据（``ON CONFLICT(date)`` 覆盖；门面 → ``MarketDataRepository``）
 
         Args:
             df: 包含融资融券数据的 DataFrame
         """
-        if df is None or df.empty:
-            return
-
-        conn = self._thread_conn()
-
-        col_map = {
-            "日期": "date",
-            "融资买入额": "buy_amount",
-            "融资偿还额": "sell_amount",
-            "融资余额": "balance",
-        }
-
-        alt_col_map = {
-            "date": "date",
-            "buy_amount": "buy_amount",
-            "sell_amount": "sell_amount",
-            "balance": "balance",
-        }
-
-        write_df = pd.DataFrame()
-        mapped = False
-        for src_col, dst_col in col_map.items():
-            if src_col in df.columns:
-                write_df[dst_col] = df[src_col].values
-                mapped = True
-
-        if not mapped:
-            for src_col, dst_col in alt_col_map.items():
-                if src_col in df.columns:
-                    write_df[dst_col] = df[src_col].values
-
-        for col in ["date", "buy_amount", "sell_amount", "balance"]:
-            if col not in write_df.columns:
-                write_df[col] = None
-
-        if "date" in write_df.columns:
-            write_df["date"] = write_df["date"].astype(str).str[:10]
-
-        try:
-            for _, row in write_df.iterrows():
-                if not row.get("date"):
-                    continue
-                conn.execute(
-                    """INSERT INTO margin_trading (date, buy_amount, sell_amount, balance)
-                       VALUES (?, ?, ?, ?)
-                       ON CONFLICT(date) DO UPDATE SET
-                           buy_amount=excluded.buy_amount,
-                           sell_amount=excluded.sell_amount,
-                           balance=excluded.balance
-                    """,
-                    (
-                        str(row["date"])[:10],
-                        row.get("buy_amount"),
-                        row.get("sell_amount"),
-                        row.get("balance"),
-                    ),
-                )
-            conn.commit()
-
-            total = conn.execute("SELECT COUNT(*) as cnt FROM margin_trading").fetchone()["cnt"]
-            self._update_meta("margin_trading", total)
-            logger.info("upsert_margin_trading: upsert %d 行", len(write_df))
-        except Exception as e:
-            conn.rollback()
-            logger.error("upsert_margin_trading 失败: %s", e)
-            raise
+        self._market.upsert_margin_trading(df)
 
     def upsert_concept_board(self, df: pd.DataFrame, source: str = "akshare"):
-        """替换今日概念板块数据"""
-        if df is None or df.empty:
-            return
-
-        today = datetime.now().strftime("%Y-%m-%d")
-
-        col_map = {
-            "板块名称": "board_name",
-            "名称": "board_name",
-            "涨跌幅": "change_pct",
-            "净流入": "net_flow",
-            "主力净流入": "net_flow",
-            "领涨股票": "lead_stock",
-            "领涨股": "lead_stock",
-        }
-        alt_col_map = {
-            "board_name": "board_name",
-            "change_pct": "change_pct",
-            "net_flow": "net_flow",
-            "lead_stock": "lead_stock",
-        }
-
-        write_df = pd.DataFrame()
-        mapped = False
-        for src_col, dst_col in col_map.items():
-            if src_col in df.columns:
-                write_df[dst_col] = df[src_col].values
-                mapped = True
-        if not mapped:
-            for src_col, dst_col in alt_col_map.items():
-                if src_col in df.columns:
-                    write_df[dst_col] = df[src_col].values
-
-        for col in ["board_name", "change_pct", "net_flow", "lead_stock"]:
-            if col not in write_df.columns:
-                write_df[col] = None
-        write_df["date"] = today
-        write_df = write_df[
-            write_df["board_name"].notna()
-            & (write_df["board_name"].astype(str).str.strip() != "")
-        ]
-        if write_df.empty:
-            logger.warning("upsert_concept_board: 无有效板块名称，跳过")
-            return
-
-        # A6：DELETE(今日) + data_meta + to_sql 同一事务（meta 先写、to_sql 结束时 commit、失败则整体 rollback）
-        try:
-            with self.transaction() as conn:
-                conn.execute("DELETE FROM concept_board WHERE date = ?", (today,))
-                total = conn.execute("SELECT COUNT(*) as cnt FROM concept_board").fetchone()["cnt"]
-                self._write_meta(conn, "concept_board", int(total) + len(write_df), source=source)
-                write_df[["date", "board_name", "change_pct", "net_flow", "lead_stock"]].to_sql(
-                    "concept_board", conn, if_exists="append", index=False
-                )
-            logger.info("upsert_concept_board: 写入 %d 行 (日期: %s)", len(write_df), today)
-        except Exception as e:
-            logger.error("upsert_concept_board 失败: %s", e)
-            raise
+        """替换今日概念板块数据（A6 同事务；门面 → ``MarketDataRepository``）"""
+        self._market.upsert_concept_board(df, source)
 
     def upsert_market_breadth(self, stats: dict, source: str = "computed"):
-        """写入/更新当日市场宽度统计"""
-        if not stats:
-            return
-
-        today = datetime.now().strftime("%Y-%m-%d")
-        conn = self._thread_conn()
-        try:
-            conn.execute(
-                """INSERT INTO market_breadth
-                   (date, limit_up, limit_down, up_count, down_count, flat_count, total)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(date) DO UPDATE SET
-                       limit_up=excluded.limit_up,
-                       limit_down=excluded.limit_down,
-                       up_count=excluded.up_count,
-                       down_count=excluded.down_count,
-                       flat_count=excluded.flat_count,
-                       total=excluded.total
-                """,
-                (
-                    today,
-                    stats.get("limit_up"),
-                    stats.get("limit_down"),
-                    stats.get("up"),
-                    stats.get("down"),
-                    stats.get("flat"),
-                    stats.get("total"),
-                ),
-            )
-            conn.commit()
-            self._update_meta("market_breadth", 1, source=source)
-            logger.info("upsert_market_breadth: 完成 (%s)", today)
-        except Exception as e:
-            conn.rollback()
-            logger.error("upsert_market_breadth 失败: %s", e)
-            raise
+        """写入/更新当日市场宽度统计（门面 → ``MarketDataRepository``）"""
+        self._market.upsert_market_breadth(stats, source)
 
     def upsert_macro_snapshot(self, data: dict, source: str = "akshare"):
-        """写入宏观快照 JSON"""
-        if not data:
-            return
-
-        today = datetime.now().strftime("%Y-%m-%d")
-        conn = self._thread_conn()
-        try:
-            conn.execute(
-                """INSERT INTO macro_snapshot (date, data_json, updated_at)
-                   VALUES (?, ?, ?)
-                   ON CONFLICT(date) DO UPDATE SET
-                       data_json=excluded.data_json,
-                       updated_at=excluded.updated_at
-                """,
-                (today, json.dumps(data, ensure_ascii=False, default=str), self._now_iso()),
-            )
-            conn.commit()
-            self._update_meta("macro_snapshot", 1, source=source)
-            logger.info("upsert_macro_snapshot: 完成 (%s)", today)
-        except Exception as e:
-            conn.rollback()
-            logger.error("upsert_macro_snapshot 失败: %s", e)
-            raise
+        """写入宏观快照 JSON（门面 → ``MarketDataRepository``）"""
+        self._market.upsert_macro_snapshot(data, source)
 
     def upsert_macro_indices(self, data: dict):
-        """写入/更新宏观指数数据
-
-        V3.11 新增: 补充 macro_indices 表数据
+        """写入/更新宏观指数数据（V3.11；门面 → ``MarketDataRepository``）
 
         Args:
-            data: {indicator_name: {date: value, ...}, ...}
-                  或 {date: {indicator_name: value, ...}, ...}
+            data: {indicator_name: {date: value, ...}, ...} 或 {date: {indicator_name: value, ...}, ...}
         """
-        if not data:
-            return
-
-        conn = self._thread_conn()
-        now = self._now_iso()
-        rows_to_upsert = []
-
-        # 兼容两种格式
-        for key, val in data.items():
-            if isinstance(val, dict):
-                # 格式1: {indicator_name: {date: value}}
-                indicator_name = key
-                for date_str, value in val.items():
-                    if value is not None:
-                        try:
-                            rows_to_upsert.append((str(date_str), indicator_name, float(value)))
-                        except (ValueError, TypeError):
-                            pass
-            elif isinstance(val, (int, float)):
-                # 格式2: {indicator_name: value} (当日数据)
-                today = datetime.now().strftime("%Y-%m-%d")
-                try:
-                    rows_to_upsert.append((today, key, float(val)))
-                except (ValueError, TypeError):
-                    pass
-
-        if not rows_to_upsert:
-            logger.warning("upsert_macro_indices: 无有效数据")
-            return
-
-        try:
-            for date_str, indicator_name, value in rows_to_upsert:
-                conn.execute(
-                    """INSERT INTO macro_indices (date, indicator_name, value)
-                       VALUES (?, ?, ?)
-                       ON CONFLICT(date, indicator_name) DO UPDATE SET
-                           value=excluded.value
-                    """,
-                    (date_str, indicator_name, value),
-                )
-            conn.commit()
-
-            total = conn.execute("SELECT COUNT(*) as cnt FROM macro_indices").fetchone()["cnt"]
-            self._update_meta("macro_indices", total)
-            logger.info("upsert_macro_indices: 写入 %d 条指标", len(rows_to_upsert))
-        except Exception as e:
-            conn.rollback()
-            logger.error("upsert_macro_indices 失败: %s", e)
-            raise
+        self._market.upsert_macro_indices(data)
 
 
 # ============================================================================
