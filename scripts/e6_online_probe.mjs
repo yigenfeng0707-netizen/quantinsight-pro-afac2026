@@ -68,7 +68,7 @@ async function doLogin(page) {
       report.login_error_text = null;
       return true;
     }
-    const m = body.match(/❌[^\n]{0,120}/);
+    const m = body.match(/❌\s*[^\n]{0,120}/);
     if (m) report.login_error_text = m[0];
   }
   return false;
@@ -100,8 +100,8 @@ try {
       for (let i = 0; i < 10; i++) {
         await page.waitForTimeout(1500);
         const body = await frame.locator("body").innerText();
-        const m = body.match(/(✅ 注册成功[^\n]*|❌[^\n]{0,120})/);
-        if (m) { regMsg = m[1]; break; }
+        const m = body.match(/(✅\s*注册成功[^\n]*|❌\s*[^\n]{0,120})/);
+        if (m) { regMsg = m[1].replace(/\s+/g, " ").trim(); break; }
       }
       if (!regMsg && round === 0) {
         // 兜底：表单内回车提交
