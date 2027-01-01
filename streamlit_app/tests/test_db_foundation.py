@@ -114,8 +114,7 @@ def test_lazy_init_happens_after_db_is_ready(isolated_qi_db, tmp_path):
 
 
 def test_resolve_db_path_only_resolves_and_makes_dir(tmp_path, monkeypatch):
-    # parent 也不存在 → 不走 ECS 分支（原逻辑先探 _ECS_DATA_DIR.parent.exists()）
-    monkeypatch.setattr(SDL, "_ECS_DATA_DIR", tmp_path / "no_such_efs" / "data")
+    # QI-DL-020：ECS 分支（_ECS_DATA_DIR）已随 ECS 退役删除，未设 QI_DATA_DB 时只走本地候选
     monkeypatch.setattr(SDL, "_LOCAL_DATA_DIR_CANDIDATES", [tmp_path / "data"])
     p = SDL.resolve_db_path()
     assert p == tmp_path / "data" / "qi_data.db"

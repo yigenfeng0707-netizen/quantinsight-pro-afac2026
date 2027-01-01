@@ -45,8 +45,9 @@ logger = logging.getLogger(__name__)
 # 数据库路径
 # ============================================================================
 
-_ECS_DATA_DIR = Path("/opt/quantinsight/data")
-# 本地路径候选：模块相对优先（防 cwd 漂移拿到空库），cwd 相对兜底（兼容旧部署布局）
+# 数据目录候选：模块相对优先（防 cwd 漂移拿到空库），cwd 相对兜底（兼容旧部署布局）
+# QI-DL-020：原 _ECS_DATA_DIR=/opt/quantinsight/data 分支随阿里云 ECS 退役删除；
+# 魔搭创空间 cwd=/app，走模块相对候选 → /app/data/qi_data.db，行为与此前一致。
 _LOCAL_DATA_DIR_CANDIDATES = [
     Path(__file__).resolve().parent.parent / "data",   # streamlit_app/data
     Path("./data"),
@@ -58,6 +59,8 @@ def resolve_db_path() -> Path:
     QI-DL-011：此前 app.py 自行拼接 data/qi_data.db，与本函数重复；现统一由此解析。
     QI-DL-015：新增 ``QI_DATA_DB`` 环境变量覆盖（与 ``QI_USERS_DB`` 对称），未设置时行为不变——
     供部署把行情库指到别处 / 本地验证把库重定向到临时副本，不触碰仓库内已跟踪的数据文件。
+    QI-DL-020：ECS（/opt/quantinsight/data）分支已随阿里云 ECS 退役删除，未设环境变量时
+    一律走本地候选（模块相对优先 → cwd 相对兜底）。
     注意：只解析路径并确保目录存在，**不会**创建数据库文件本身。
     """
     env = os.environ.get("QI_DATA_DB", "").strip()
@@ -65,12 +68,9 @@ def resolve_db_path() -> Path:
         p = Path(os.path.abspath(os.path.expanduser(env)))
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
-    if _ECS_DATA_DIR.parent.exists():
-        db_dir = _ECS_DATA_DIR
-    else:
-        db_dir = next((d for d in _LOCAL_DATA_DIR_CANDIDATES
-                       if (d / "qi_data.db").exists()),
-                      _LOCAL_DATA_DIR_CANDIDATES[0])
+    db_dir = next((d for d in _LOCAL_DATA_DIR_CANDIDATES
+                   if (d / "qi_data.db").exists()),
+                  _LOCAL_DATA_DIR_CANDIDATES[0])
     db_dir.mkdir(parents=True, exist_ok=True)
     return db_dir / "qi_data.db"
 

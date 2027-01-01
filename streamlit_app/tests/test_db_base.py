@@ -387,7 +387,7 @@ def test_resolve_db_path_env_override(tmp_path, monkeypatch):
     assert SDL.resolve_db_path() == target
     assert target.parent.is_dir() and not target.exists()    # 只建目录，不建文件
     monkeypatch.setenv("QI_DATA_DB", "  ")
-    monkeypatch.setattr(SDL, "_ECS_DATA_DIR", tmp_path / "no_such_efs" / "data")
+    # QI-DL-020：_ECS_DATA_DIR 已随 ECS 退役删除，空值直接走本地候选
     monkeypatch.setattr(SDL, "_LOCAL_DATA_DIR_CANDIDATES", [tmp_path / "data"])
     assert SDL.resolve_db_path() == tmp_path / "data" / "qi_data.db"      # 空值 → 回落原逻辑
 

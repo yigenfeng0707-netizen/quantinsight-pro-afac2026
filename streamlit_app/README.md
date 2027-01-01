@@ -3,7 +3,7 @@
 > **AI 驱动的另类数据量化投研平台** ｜ 资管科技赛道
 > 业内首家把 **SHAP 可解释性** 深度集成到 A 股选股的 AI 平台
 > 第七届长三角金融科技创新与应用大赛 · 科技企业报名
-> 在线 Demo：http://121.196.102.54（阿里云杭州）
+> 在线 Demo：https://gsym236998-quantinsight-pro.ms.show（魔搭创空间 ModelScope Docker）
 > 版本：V3.0（2026年6月冠军冲刺版）
 
 ---
@@ -44,7 +44,7 @@
 
 ### 1. 在线访问（推荐）
 
-访问生产环境：**http://121.196.102.54**（阿里云杭州 · Windows）
+访问生产环境：**https://gsym236998-quantinsight-pro.ms.show**（魔搭创空间 ModelScope Docker · Streamlit :7860）
 
 ### 2. 本地运行（开发者）
 
@@ -74,22 +74,12 @@ streamlit run app.py
 3. 选择本仓库，main file 选择 `app.py`
 4. 一键部署，免费
 
-### 4. 阿里云 ECS 部署（生产）
+### 4. 魔搭创空间部署（生产，ModelScope Docker）
 
-```bash
-# 部署文件到ECS
-cd ..
-python _ecs_deploy_files.py
-python _deploy_features.py
-python _deploy_p2.py
+代码合并到 `main` 后，由 GitHub Actions（`.github/workflows/deploy-modelscope.yml`）自动组装 payload、推送魔搭并触发部署；镜像与启动脚本见 `deploy/modelscope/`（`Dockerfile` · `entrypoint.sh`：环境探针 → 数据库准备（解压 `data/qi_data_db.gz`）→ `streamlit run app.py --server.port=7860`）。
+`secrets.toml` 由 CI 从 GitHub Secret 注入 payload 的 `.streamlit/`，不入库；本地开发放 `streamlit_app/.streamlit/secrets.toml`，模板见 `deploy/secrets.toml.example`。
 
-# 配置域名+SSL
-python _setup_domain.py
-python _update_domain_nginx.py
-python _enable_https.py
-```
-
-详细部署指南：[QuantInsight_Pro_Streamlit_Cloud_Deploy_V1.md](../QuantInsight_Pro_Streamlit_Cloud_Deploy_V1.md)
+> 注：原「阿里云 ECS 部署」章节及其部署脚本已随 ECS 退役删除（QI-DL-020）。
 
 ---
 
@@ -142,15 +132,16 @@ python _enable_https.py
 | **akshare** | A股数据主源（11.4年回测） |
 | **东方财富** | 行业/北向资金（备份） |
 | **Tushare Pro** | 财务/因子（高级） |
-| **PostgreSQL** | 用户/订单/配置（生产） |
+| **SQLite** | 行情库 `data/qi_data.db`（容器启动时由 `qi_data_db.gz` 解压）· 用户库 `data/users.db`（生产与本地均为 SQLite） |
+
+> PostgreSQL 迁移为规划中的 P1 事项（本地验证工件见 `deploy/pg/`），当前线上与本地均运行 SQLite。
 
 ### 基础设施层
-| 组件 | 规格 | SLA |
-|------|------|-----|
-| **阿里云ECS** | 2核4G×2（双活） | 99.95% |
-| **Nginx** | 1.24 反向代理 | 99.99% |
-| **Let's Encrypt** | SSL证书（自动续期） | 100% |
-| **域名DNS** | 阿里云DNS | 100% |
+| 组件 | 规格 | 说明 |
+|------|------|------|
+| **魔搭创空间** | ModelScope Docker（Streamlit :7860） | 平台托管 |
+| **公网访问** | `https://gsym236998-quantinsight-pro.ms.show`（平台 CDN + TLS） | 平台托管 |
+| **CI/CD** | GitHub Actions `deploy-modelscope.yml`（push `main` → 自动部署） | — |
 
 ### 工具链
 | 工具 | 用途 |
@@ -336,7 +327,7 @@ python _check_syntax.py
 |------|------|------|------|
 | **项目负责人** | 冯亦根 | fengyigen@qq.com | 整体定位 · 平台研发 · 评测组织 |
 
-**在线 Demo**：http://121.196.102.54（阿里云杭州 · Windows Server 2022）
+**在线 Demo**：https://gsym236998-quantinsight-pro.ms.show（魔搭创空间 ModelScope Docker）
 
 ---
 

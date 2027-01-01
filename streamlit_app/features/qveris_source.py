@@ -103,10 +103,13 @@ _tool_cache: Dict[str, Tuple[str, str]] = {}
 
 
 def _secrets_paths() -> List[Path]:
+    """secrets.toml 候选：模块相对（魔搭创空间 → /app/.streamlit/secrets.toml，CI 注入处）→ 环境变量覆盖。
+
+    QI-DL-020：原 /opt/quantinsight 候选随阿里云 ECS 退役删除。
+    """
     app_dir = Path(__file__).resolve().parents[1]
     return [
         app_dir / ".streamlit" / "secrets.toml",
-        Path("/opt/quantinsight/.streamlit/secrets.toml"),
         Path(os.environ.get("QVERIS_SECRETS_PATH", "")),
     ]
 
