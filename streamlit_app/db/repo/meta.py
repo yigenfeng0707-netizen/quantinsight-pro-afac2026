@@ -1,20 +1,23 @@
 # -*- coding: utf-8 -*-
-"""MetaRepository（QI-DL-032）：``data_meta`` 表级新鲜度（``last_updated`` / ``row_count`` / ``source``）。
+"""MetaRepository（QI-DL-032）：``data_meta`` 表级新鲜度（``last_updated`` / ``row_count`` / ``source``）
+与 ``quality_log`` 质量门禁结果。
 
-从 ``QIDataDB.get_freshness`` / ``refresh_meta`` / ``_write_meta`` 抽出。``upsert`` 的 SQL 用 ``:name`` 参数，
-**裸 sqlite3 连接原生支持**，所以 ``features.sqlite_data_layer._write_meta``（仍在其它 upsert 的事务内被调用）
-与仓库共用同一份 ``UPSERT_META_SQL``——迁移期不出现两份语义。
+从 ``QIDataDB.get_freshness`` / ``refresh_meta`` / ``_write_meta`` / ``log_quality`` / ``get_quality_log`` 抽出。
+``upsert`` 的 SQL 用 ``:name`` 参数，**裸 sqlite3 连接原生支持**，所以 ``features.sqlite_data_layer._write_meta``
+（仍在其它 upsert 的事务内被调用）与仓库共用同一份 ``UPSERT_META_SQL``——迁移期不出现两份语义。
 
 ``ON CONFLICT … DO UPDATE SET x = excluded.x`` 为 SQLite 与 PostgreSQL 共有语法，本文件无需方言分支。
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from datetime import datetime
 from typing import Optional
 
+import pandas as pd
 from sqlalchemy import Connection, text
 
 from db.repo.base import Repository
@@ -32,6 +35,8 @@ UPSERT_META_SQL = """INSERT INTO data_meta (table_name, last_updated, row_count,
         last_updated=excluded.last_updated,
         row_count=excluded.row_count,
         source=excluded.source"""
+LOG_QUALITY_SQL = "INSERT INTO quality_log (ts, overall, details_json) VALUES (:ts, :overall, :details_json)"
+GET_QUALITY_LOG_SQL = "SELECT ts, overall, details_json FROM quality_log ORDER BY id DESC LIMIT :limit"
 
 _EMPTY_FRESHNESS = {"last_updated": None, "row_count": None, "age_minutes": None}
 
@@ -86,3 +91,25 @@ class MetaRepository(Repository):
             total = int(conn.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar())
             upsert(conn, table_name, total, source)
         return total
+
+    # ------------------------------------------------------------------ quality_log（数据质量门禁结果）
+
+    def log_quality(self, overall: str, details: dict, *, now: Optional[str] = None) -> None:
+        """写一条质量门禁结果（production_check / data_quality 调用）。失败只记日志不抛（门面历史契约）。"""
+        try:
+            with self.write() as conn:
+                conn.execute(text(LOG_QUALITY_SQL),
+                             {"ts": now or _now_iso(), "overall": overall,
+                              "details_json": json.dumps(details, ensure_ascii=False)})
+        except Exception as e:
+            logger.error("log_quality 失败: %s", e)
+
+    def get_quality_log(self, limit: int = 10) -> Optional[pd.DataFrame]:
+        """最近 N 条质量门禁结果（治理页展示用）；空 → None。"""
+        try:
+            with self.read() as conn:
+                df = pd.read_sql(text(GET_QUALITY_LOG_SQL), conn, params={"limit": int(limit)})
+        except Exception as e:
+            logger.warning("读取 quality_log 失败: %s", e)
+            return None
+        return None if df.empty else df

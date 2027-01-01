@@ -38,6 +38,7 @@ import pandas as pd
 from db.config import BACKEND_SQLITE, DBSettings
 from db.engine import Engine
 from db.repo.meta import UPSERT_META_SQL, MetaRepository, meta_params
+from db.repo.predictions import PREDLOG_UNIQUE_INDEX, PredictionsRepository
 from db.session import connection as _session_connection
 
 logger = logging.getLogger(__name__)
@@ -244,8 +245,7 @@ CREATE TABLE IF NOT EXISTS data_meta (
 # 历史缺陷：log_predictions 是裸 INSERT 且无唯一键，每次渲染追加 800–3200 行不去重
 # （生产库 3,196 行实为 799 组 × 4 重复）。迁移：重复组按 min(id) 去重后建唯一索引；
 # 若某重复组内 pred_20d 不一致（含 NULL 与非 NULL 混合）→ 中止迁移、记 ERROR、保持原状。
-
-PREDLOG_UNIQUE_INDEX = "ux_predictions_log_key"
+# （PREDLOG_UNIQUE_INDEX 定义在 db.repo.predictions，本层 import 复用）
 
 _MIG_PREDLOG_CONFLICT_GROUPS = """
 SELECT COUNT(*) FROM (
@@ -340,8 +340,11 @@ class QIDataDB:
             logger.error("读取 DBSettings 失败，connection() 退回默认配置: %s", e)
             settings = DBSettings(busy_timeout_ms=30_000)
         self._settings = replace(settings, backend=BACKEND_SQLITE, sqlite_path=self._db_path)
-        # QI-DL-032：仓库层绑定到**本实例**的路径（显式 db_path / 测试 tmp 路径都能正确跟随），不读 env
-        self._meta = MetaRepository(engine=Engine(settings=self._settings))
+        # QI-DL-032：仓库层绑定到**本实例**的路径（显式 db_path / 测试 tmp 路径都能正确跟随），不读 env；
+        # 所有仓库共享同一个 Engine 描述 → 共享其懒建的 ro / rw SQLAlchemy engine
+        self._engine = Engine(settings=self._settings)
+        self._meta = MetaRepository(engine=self._engine)
+        self._predictions = PredictionsRepository(engine=self._engine)
         self._init_db()
 
     # ------------------------------------------------------------------
@@ -1070,106 +1073,34 @@ class QIDataDB:
     # ==================================================================
 
     def log_quality(self, overall: str, details: dict):
-        """写一条质量门禁结果（production_check / data_quality 调用）"""
-        now = self._now_iso()
-        conn = self._thread_conn()
-        try:
-            conn.execute(
-                """INSERT INTO quality_log (ts, overall, details_json)
-                   VALUES (?, ?, ?)""",
-                (now, overall, json.dumps(details, ensure_ascii=False)),
-            )
-            conn.commit()
-        except Exception as e:
-            conn.rollback()
-            logger.error("log_quality 失败: %s", e)
+        """写一条质量门禁结果（production_check / data_quality 调用）。门面 → ``MetaRepository.log_quality``。"""
+        self._meta.log_quality(overall, details)
 
     def get_quality_log(self, limit: int = 10) -> Optional[pd.DataFrame]:
-        """读取最近 N 条质量门禁结果（治理页展示用）"""
-        conn = self._thread_conn()
-        try:
-            df = pd.read_sql(
-                "SELECT ts, overall, details_json FROM quality_log "
-                "ORDER BY id DESC LIMIT ?",
-                conn, params=(limit,),
-            )
-        except Exception as e:
-            logger.warning("读取 quality_log 失败: %s", e)
-            return None
-        if df.empty:
-            return None
-        return df
+        """读取最近 N 条质量门禁结果（治理页展示用）。门面 → ``MetaRepository.get_quality_log``。"""
+        return self._meta.get_quality_log(limit)
 
     # ==================================================================
-    # 模型预测日志（predictions_log）
+    # 模型预测日志（predictions_log）—— 门面 → PredictionsRepository（QI-DL-032）
     # ==================================================================
-
-    _PREDLOG_APPEND_SQL = """
-        INSERT INTO predictions_log (ts, model_id, code, asof_date, pred_20d)
-        VALUES (?, ?, ?, ?, ?)
-    """
-    _PREDLOG_UPSERT_SQL = """
-        INSERT INTO predictions_log (ts, model_id, code, asof_date, pred_20d)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(model_id, code, asof_date) DO UPDATE SET
-            ts=excluded.ts,
-            pred_20d=COALESCE(excluded.pred_20d, predictions_log.pred_20d)
-    """
-
-    def _predictions_log_has_unique_index(self, conn: sqlite3.Connection) -> bool:
-        return conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (PREDLOG_UNIQUE_INDEX,)
-        ).fetchone() is not None
 
     def log_predictions(self, model_id: str, rows: list[tuple]):
         """批量落预测（同 model+code+asof 覆盖）。等价于 ``log_predictions_batch``（A3）。"""
         self.log_predictions_batch(model_id, rows)
 
     def log_predictions_batch(self, model_id: str, rows: list[tuple]):
-        """批量落预测（A3：单事务 executemany upsert，``ON CONFLICT(model_id, code, asof_date) DO UPDATE``）
-
-        docstring 原本就承诺"同 model+code+asof 覆盖"，但历史实现是裸 INSERT——每次渲染都追加
-        800–3200 行不去重。现在依赖 ``_init_db`` 建的唯一索引 ``ux_predictions_log_key``；
-        若迁移因组内 pred_20d 不一致被中止（无唯一索引），回退为追加写并告警，行为同旧实现。
+        """批量落预测（A3：单事务 executemany upsert）。门面 → ``PredictionsRepository.log_batch``。
 
         Args:
             model_id: 注册模型 id
             rows: [(code, asof_date, pred_20d), ...]
         """
-        if not rows:
-            return
-        now = self._now_iso()
-        payload = [(now, model_id, c, d, p) for c, d, p in rows]
-        try:
-            with self.transaction() as conn:
-                if self._predictions_log_has_unique_index(conn):
-                    conn.executemany(self._PREDLOG_UPSERT_SQL, payload)
-                else:
-                    logger.warning(
-                        "predictions_log 缺少唯一索引 %s（A3 迁移被中止），本次回退为追加写入 %d 行",
-                        PREDLOG_UNIQUE_INDEX, len(payload))
-                    conn.executemany(self._PREDLOG_APPEND_SQL, payload)
-        except Exception as e:
-            logger.error("log_predictions 失败: %s", e)
+        self._predictions.log_batch(model_id, rows)
 
     def get_predictions(self, model_id: Optional[str] = None,
                         limit: int = 50000) -> Optional[pd.DataFrame]:
-        """读取预测日志（监控页对齐实现收益用）"""
-        conn = self._thread_conn()
-        try:
-            if model_id:
-                df = pd.read_sql(
-                    "SELECT * FROM predictions_log WHERE model_id = ? "
-                    "ORDER BY id DESC LIMIT ?",
-                    conn, params=(model_id, limit))
-            else:
-                df = pd.read_sql(
-                    "SELECT * FROM predictions_log ORDER BY id DESC LIMIT ?",
-                    conn, params=(limit,))
-        except Exception as e:
-            logger.warning("读取 predictions_log 失败: %s", e)
-            return None
-        return None if df.empty else df
+        """读取预测日志（监控页对齐实现收益用）。门面 → ``PredictionsRepository.get``。"""
+        return self._predictions.get(model_id, limit)
 
     def upsert_financials(self, rows: list[dict]):
         """批量写入财务指标行（主键冲突即覆盖）
