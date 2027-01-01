@@ -12,11 +12,13 @@ WORKDIR /app
 
 # 先装依赖（利用层缓存）
 COPY requirements.txt .
-# 清华镜像偶发返回"200 但空"的索引页（2027-01-01 13:02 实测：pip 报 streamlit==1.69.0 … from versions: none，
-# 几分钟后同一版本可装），而 pip 自带重试只覆盖连接错误、不覆盖这种空响应——故整条命令重试 3 次；
+# PyPI 源用阿里云镜像：魔搭构建器在阿里云（出口 47.92.200.108，张家口），同云内网路径最短最稳。
+# 此前用清华镜像，2027-01-01 两次 BuildFailed：pip 报 "streamlit==1.69.0 … from versions: none"——
+# 清华对构建器 IP 返回"200 但空"的索引页（疑似限流；同日从开发机 curl 同一页面正常），且 pip 自带重试
+# 只覆盖连接错误、不覆盖空响应，重试 3 次在 43s 内全部同样失败。整条命令仍重试 3 次兜底镜像抖动；
 # 三次都失败则构建失败（末尾 [ "$ok" = 1 ] 决定退出码，不能让循环吞掉失败）。
 RUN ok=0; for i in 1 2 3; do \
-      pip install --no-cache-dir -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple && { ok=1; break; }; \
+      pip install --no-cache-dir -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/ && { ok=1; break; }; \
       echo "[deps] pip install attempt $i failed; retrying in 20s"; sleep 20; \
     done; [ "$ok" = 1 ]
 
