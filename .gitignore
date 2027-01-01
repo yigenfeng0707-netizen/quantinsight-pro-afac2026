@@ -88,9 +88,11 @@ _m2.txt
 _p.py
 _patch_*.py
 
-# 运行时数据 (Streamlit 模拟交易/任务)
+# 运行时数据 (Streamlit 模拟交易/任务/组合/预警)
 _tasks_data/
 _trades_data/
+_portfolio_data/
+_alerts_data/
 
 # 临时生成脚本 (一次性,无需入库)
 _check_*.py

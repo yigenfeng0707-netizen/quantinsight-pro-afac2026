@@ -16,15 +16,20 @@
 与 app.py 同步：``SMOKE_PAGES`` 是硬编码清单，``test_smoke_page_list_matches_app_py`` 用 ``ast`` 解析 ``app.py`` 的
 ``page_options`` 字面量保证二者一致（管理员专属的 '⚙️ 管理后台' 不在非管理员清单内）。
 
-已知问题（保持可见，不放宽断言）：渲染期同步出网的页面用 ``xfail(strict=False)`` 标注——种子库 ``stock_spot`` 为空，
-``safe_get_spot_df`` 在 SQLite 落空后直连东财 / akshare，且 ``safe_akshare_call`` 无请求超时；本机实测见各 reason。
-数据层去网络化（或种子库补 ``stock_spot``）后这些页面会自动转为 XPASS → 届时删除标记。
+密封（hermetic，见 ``_hermetic_network``）：冒烟全程封外网（只放行回环）、清代理环境变量、把 HTTP 客户端的重试退避 sleep
+缩到 0.01s。理由：冒烟断言的是"页面能无异常地在预算内渲染"，不是"外网今天通不通"——种子库 ``stock_spot`` 为空时
+多页会在渲染期同步回落到东财 / akshare，真实出网让冒烟既慢又不确定（本机宽带下另类数据仪表盘 45s、实时数据看板 28s，
+CI 的美国 runner 更慢甚至挂起）。封网后各 fetcher 立即走自己的兜底路径，19 页全部 ≤4s。线上外网可达性由
+keepalive / 真实探活负责，不属于本测试的断言范围。
 """
 from __future__ import annotations
 
 import ast
+import errno
+import ipaddress
 import re
 import shutil
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -65,16 +70,6 @@ SMOKE_PAGES = [
     "🛡️ 质量管控",
     "👤 个人中心",
 ]
-
-# 渲染期同步出网（akshare / 东方财富直连）的页面：种子库 stock_spot 为空 → safe_get_spot_df 落空后直连外网，
-# safe_akshare_call 无请求超时；本机（2026-01-01，宽带）五次实测均超 10s 预算（范围见各 reason）。保持断言不放宽，用 xfail(strict=False) 可见化。
-_NET_XFAIL = {
-    "📊 实时数据看板": "渲染期同步出网（dashboard_v2: fetch_macro/industry/money_flow → 东财），本机五次实测 19.6–25s > 10s 预算",
-    "📡 智能盯盘": "渲染期同步出网（fetch_northbound_df_cached → 东财），本机五次实测 10.7–11.1s > 10s 预算",
-    "⚡ 智能指令": "渲染期同步出网（ak.×2 + fetch_northbound_df_cached），本机五次实测 11.4–13.6s > 10s 预算",
-    "📡 另类数据仪表盘": "渲染期同步出网（ak.×13 + fetch_*×5，含北向资金主接口失败重试），本机五次实测 43–47s > 10s 预算",
-    "📊 行业分析": "渲染期同步出网（stock_spot 为空 → load_industry_cons/ak.；东财板块接口 RemoteDisconnected 重试），本机五次实测 17.5–19.5s > 10s 预算",
-}
 
 # 不应影响冒烟的环境变量：LLM 密钥（AI 页走 mock）、后台财报引导线程（出网）
 _UNSET_ENV = (
@@ -226,6 +221,92 @@ def _module_isolation():
     _reset_process_state()
 
 
+# 回环地址：Windows 上 asyncio 事件循环的 socketpair 用 127.0.0.1 回环模拟（Streamlit 运行时自带），
+# 封网时必须放行，否则 AppTest 自身起不来
+_LOOPBACK = {"", "localhost", "0.0.0.0"}
+
+
+def _is_loopback(host) -> bool:
+    if host is None:
+        return True
+    h = str(host).strip().lower()
+    if h in _LOOPBACK:
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return h == "localhost"
+
+
+def _blocked(what: str, addr) -> OSError:
+    return OSError(errno.ECONNREFUSED, f"[smoke] 外网已禁用（hermetic）: {what} {addr!r}")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _hermetic_network():
+    """冒烟全程禁止外网（QI-DL-018 可确定性要求）。
+
+    渲染期同步出网（东财 / akshare）让冒烟既慢又不确定：本机宽带下另类数据仪表盘要 45s，CI 的美国 runner
+    更慢甚至挂起。冒烟要断言的是"页面能无异常地在预算内渲染"，不是"外网今天通不通"——所以这里把外网
+    封死（只放行回环），各 fetcher 立即拿到 ECONNREFUSED / gaierror，走它们各自的兜底路径；代理环境变量
+    一并清掉（否则 requests 会连到本机代理再出网）。线上外网可达性由 keepalive / 真实探活负责。
+    """
+    import socket
+
+    mp = pytest.MonkeyPatch()
+    real_connect = socket.socket.connect
+    real_connect_ex = socket.socket.connect_ex
+    real_gai = socket.getaddrinfo
+
+    def _ext(self, address) -> bool:
+        return self.family in (socket.AF_INET, socket.AF_INET6) and address and not _is_loopback(address[0])
+
+    def _connect(self, address):
+        if _ext(self, address):
+            raise _blocked("connect", address)
+        return real_connect(self, address)
+
+    def _connect_ex(self, address):
+        if _ext(self, address):
+            raise _blocked("connect_ex", address)
+        return real_connect_ex(self, address)
+
+    def _getaddrinfo(host, *args, **kwargs):
+        if not _is_loopback(host):
+            # EAI_NONAME 只在部分平台存在（Windows 无）；缺省时只带消息
+            code = getattr(socket, "EAI_NONAME", None)
+            msg = f"[smoke] 外网已禁用（hermetic）: getaddrinfo {host!r}"
+            raise socket.gaierror(code, msg) if code is not None else socket.gaierror(msg)
+        return real_gai(host, *args, **kwargs)
+
+    mp.setattr(socket.socket, "connect", _connect)
+    mp.setattr(socket.socket, "connect_ex", _connect_ex)
+    mp.setattr(socket, "getaddrinfo", _getaddrinfo)
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        mp.delenv(k, raising=False)
+    mp.setenv("NO_PROXY", "*")
+
+    # 封网后 HTTP 客户端的重试退避 sleep 毫无意义（实测：eastmoney_direct._http_get 每次失败睡 1.5s、
+    # akshare.request_with_retry 每次 ≈2.4s，实时数据看板一页就退避 27s+10s）。只加速 ≥0.5s 的退避，且只对
+    # 应用侧 / 第三方 HTTP 客户端生效；Streamlit 自身的轮询 sleep（watcher / local_script_runner，在
+    # site-packages/streamlit/ 下）保持原样，避免后台线程空转。
+    real_sleep = time.sleep
+    _st_pkg = "/site-packages/streamlit/"
+
+    def _sleep(secs):
+        if secs >= 0.5:
+            fn = sys._getframe(1).f_code.co_filename.replace("\\", "/")
+            if _st_pkg not in fn:
+                secs = 0.01
+        real_sleep(secs)
+
+    mp.setattr(time, "sleep", _sleep)
+    try:
+        yield
+    finally:
+        mp.undo()
+
+
 def _redirect_runtime_dirs(monkeypatch, base: Path) -> None:
     """把页面会写的运行期目录（模块级常量）改道到 tmp；模块不可导入时跳过（页面自身会暴露问题）。"""
     import importlib
@@ -280,10 +361,7 @@ def _nav(at: AppTest):
 # ------------------------------------------------------------------------------- 逐页冒烟
 
 
-@pytest.mark.parametrize("page", [
-    pytest.param(p, marks=pytest.mark.xfail(strict=False, reason=_NET_XFAIL[p])) if p in _NET_XFAIL else p
-    for p in SMOKE_PAGES
-])
+@pytest.mark.parametrize("page", SMOKE_PAGES)
 def test_smoke_page(app, page, request):
     """选中侧边栏页面单选 → run() → 无异常且 ≤10s（耗时同时写入 junit 属性 elapsed_s）。"""
     radio = _nav(app)
