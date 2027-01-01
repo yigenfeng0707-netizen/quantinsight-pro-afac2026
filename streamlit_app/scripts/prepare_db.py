@@ -12,6 +12,7 @@
   python scripts/prepare_db.py                   # entrypoint 默认：还原 + 解压
   python scripts/prepare_db.py --check           # 只打印状态，不改任何文件
   python scripts/prepare_db.py --final-snapshot  # 末次快照（reason=manual，预算 3s）
+  python scripts/prepare_db.py --final-snapshot --reason sigterm  # entrypoint 停机钩子（reason 写入 manifest）
 
 退出码: 0 成功 / 1 行情库未就绪 / 2 快照目录不可用
 """
@@ -50,6 +51,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="QuantInsight 启动前数据库准备")
     ap.add_argument("--check", action="store_true", help="只打印状态，不改任何文件")
     ap.add_argument("--final-snapshot", action="store_true", help="对默认目标做一次末次快照后退出")
+    ap.add_argument("--reason", default="manual", help="末次快照 reason（写入 manifest，如 manual / sigterm）")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出报告")
     args = ap.parse_args(argv)
 
@@ -71,8 +73,9 @@ def main(argv=None) -> int:
             print("[prepare_db] 快照目录不可用（QI_SNAP_DIR 未设且 /mnt/workspace 不可写），无法末次快照")
             return _emit(report, 2)
         svc = P.SnapshotService(P.default_targets(), snap_dir, interval=3600)
-        report["results"] = svc.final_snapshot("manual")
-        print(f"[prepare_db] 末次快照: {report['results']}")
+        report["reason"] = args.reason
+        report["results"] = svc.final_snapshot(args.reason)
+        print(f"[prepare_db] 末次快照(reason={args.reason}): {report['results']}")
         return _emit(report, 0)
 
     # ---- 1) 快照还原 ------------------------------------------------------
