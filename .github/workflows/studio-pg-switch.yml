@@ -236,6 +236,17 @@ jobs:
               "https://modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO/logs/$lt" || echo "000")
             echo "logs/$lt -> HTTP $lcode ($(wc -c < "/tmp/mslogs/$lt.json" 2>/dev/null || echo 0) bytes)"
           done
+          # 影子比对在后台执行（2 vCPU 上全量 15 表约 70s，2027-01-02 实测 71.4s）：日志里出现 [shadow] 之前
+          # 最多再等 60s（6×10s），避免验收日志抓取早于后台比对完成而漏掉 [shadow] 行。
+          for i in 1 2 3 4 5 6; do
+            if grep -q '\[shadow\]' /tmp/mslogs/run.json 2>/dev/null; then break; fi
+            echo "[shadow] not in logs yet (poll $i/6) — waiting 10s"
+            sleep 10
+            lcode=$(curl -s -o "/tmp/mslogs/run.json" -w "%{http_code}" \
+              -H "Authorization: Bearer $MS_TOKEN" -A "Mozilla/5.0" \
+              "https://modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO/logs/run" || echo "000")
+            echo "logs/run (poll $i) -> HTTP $lcode ($(wc -c < "/tmp/mslogs/run.json" 2>/dev/null || echo 0) bytes)"
+          done
           python3 - <<'EOF'
           import json, os, pathlib, re, sys
           out = pathlib.Path("/tmp/mslogs")
