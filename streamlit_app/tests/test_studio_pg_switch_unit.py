@@ -1,0 +1,93 @@
+# -*- coding: utf-8 -*-
+"""QI-DL-053 线上容器内 PG 切换开关：工作流静态接线 + entrypoint 只读 DSN + 探针密钥存在性（不联网、不启动 PG）。"""
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = REPO_ROOT / ".github" / "workflows" / "studio-pg-switch.yml"
+ENTRYPOINT = REPO_ROOT / "deploy" / "modelscope" / "entrypoint.sh"
+PROBE = REPO_ROOT / "streamlit_app" / "scripts" / "probe_env.py"
+
+
+def _text(p: Path) -> str:
+    return p.read_text(encoding="utf-8")
+
+
+def _load_probe():
+    spec = importlib.util.spec_from_file_location("probe_env_under_test_053", PROBE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_entrypoint_exports_pg_ro_dsn_inside_pg_gate():
+    """QI-DL-036 层 2：PG 后端必须显式 QI_PG_RO_DSN（qi_dataagent_ro），由 entrypoint 在 PG 分支导出。"""
+    text = _text(ENTRYPOINT)
+    gate = text.split('if [ "${QI_DB_BACKEND:-sqlite}" = "postgres" ]; then', 1)[1].split("\nfi\n", 1)[0]
+    assert 'export QI_PG_DSN="postgresql://qi_app:${QI_APP_PW}@127.0.0.1:${QI_PG_PORT:-5432}/${QI_PG_DB:-qi}"' in gate
+    assert ('export QI_PG_RO_DSN="postgresql://qi_dataagent_ro:${QI_RO_PW}'
+            '@127.0.0.1:${QI_PG_PORT:-5432}/${QI_PG_DB:-qi}"') in gate
+    # 顺序：先导出两个 DSN，再启动 pg_bootstrap（--start 内部读 QI_PG_*_PW，sql_runner/readiness 读 DSN）
+    assert gate.index("QI_PG_RO_DSN") < gate.index("scripts/pg_bootstrap.py --start")
+    # 只读 DSN 不得出现在默认 sqlite 路径之外被导出：整个脚本仅此一处 export
+    assert text.count("export QI_PG_RO_DSN=") == 1
+
+
+def test_switch_workflow_contract_static():
+    """工作流契约：三种 action / 仓库守卫 / 同部署并发组 / 密钥只生成不覆盖不打印 / 变量切换 / 重建验收。"""
+    wf = _text(WORKFLOW)
+    assert "workflow_dispatch:" in wf
+    for act in ("status", "enable", "disable"):
+        assert f"- {act}" in wf
+    assert "if: github.repository == 'yigenfeng0707-netizen/quantinsight-pro-afac2026'" in wf
+    # 与部署工作流同并发组且不取消：切换与重建串行
+    assert "group: modelscope-deploy" in wf and "cancel-in-progress: false" in wf
+    # 端点
+    assert "modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO/secrets" in wf
+    assert "modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO/variables" in wf
+    assert "/deploy" in wf and "logs/$lt" in wf
+    # 4 个角色口令：仅 enable 步骤生成；openssl rand -hex 16（无管道，避免 pipefail 下 SIGPIPE）
+    assert "if: inputs.action == 'enable'" in wf
+    for key in ("QI_PG_ADMIN_PW", "QI_APP_PW", "QI_ETL_PW", "QI_RO_PW"):
+        assert key in wf
+    assert "val=$(openssl rand -hex 16)" in wf
+    assert "keep existing secret: $key (never overwritten)" in wf
+    # 绝不打印口令 / 不开启 shell 跟踪 / 不把值写入日志
+    assert 'echo "$val"' not in wf and "echo $val" not in wf
+    assert not any(ln.strip() == "set -x" for ln in wf.splitlines())  # 不得开启 shell 跟踪（注释里提到不算）
+    assert "value hidden" in wf
+    # 变量值：enable→postgres，disable→sqlite
+    assert 'want="postgres"' in wf and 'want="sqlite"' in wf
+    assert "QI_DB_BACKEND" in wf
+    # 构建状态失败态与部署工作流同口径；验收含 health + 首页 + 当前 boot 段日志判定
+    for st in ("Running", "BuildFailed", "BuildError"):
+        assert st in wf
+    assert "/_stcore/health" in wf and "Mozilla/5.0" in wf
+    assert "start done backend=postgres" in wf
+    assert "首次迁移完成" in wf and "快照还原核对通过" in wf
+    assert "rfind(\"[entrypoint] host=\")" in wf
+    # status 只读：密钥配置/改变量/重建/验收步骤都不得在 status 下执行
+    assert wf.count("if: inputs.action != 'status'") == 4
+    assert "MS_TOKEN: ${{ secrets.MODELSCOPE_API_KEY }}" in wf
+
+
+def test_probe_reports_pg_secret_presence_bool_only():
+    """探针 v7：回报 QI_PG_*_PW / QI_PG_RO_DSN 是否存在（bool），密钥类不进明文 flags。"""
+    mod = _load_probe()
+    assert mod.PROBE_VERSION == 7
+    for k in ("QI_PG_ADMIN_PW", "QI_APP_PW", "QI_ETL_PW", "QI_RO_PW", "QI_PG_RO_DSN", "QI_PG_DSN"):
+        assert k in mod.SECRET_ENV_KEYS
+        assert k not in mod.QI_FLAG_KEYS
+    assert "QI_DB_BACKEND" in mod.QI_FLAG_KEYS  # 明文开关：证明 Studio 变量注入（值为 postgres/sqlite，非密钥）
+
+
+def test_probe_pg_secret_presence_never_leaks_value(monkeypatch):
+    mod = _load_probe()
+    monkeypatch.setenv("QI_RO_PW", "ro-secret-value-abc")
+    monkeypatch.delenv("QI_APP_PW", raising=False)
+    pres = mod.secret_env_presence()
+    assert pres["QI_RO_PW"] is True and pres["QI_APP_PW"] is False
+    assert all(isinstance(v, bool) for v in pres.values())
+    assert "ro-secret-value-abc" not in repr(pres)

@@ -68,15 +68,16 @@ S/I/U/D = SELECT/INSERT/UPDATE/DELETE。库级：`CONNECT` 授三个 LOGIN 角�
 - IDENTITY 序列取 `max(sqlite_sequence.seq, max(id))` 做 `setval`，**不复用**历史已删 id（`predictions_log` 续号 165,342）；`setval` 不随事务回滚，失败只会跳号。
 - `02_migrate.py` 可重跑：同一事务内按 FK 逆序 DELETE 全部 20 张目标表再 COPY；`audit.audit_log` 不在范围内——若已有审计引用 users，`DELETE auth.users` 被 FK RESTRICT 拦下（有意为之）。
 
-## 本地 vs 线上（P1-online）
-| | 本地（本目录） | 线上（待宿主 H0） |
-|---|---|---|
-| 实例 | Docker `postgres:17-alpine`，仅 `127.0.0.1:5433`，无 TLS | RDS PG 17：`sslmode=verify-full`、`scram-sha-256`、白名单按 E9；DSN 经 Studio Secrets 注入 |
-| 执行身份 | 超级用户 `postgres` | 无超级用户：执行账号需 CREATEROLE、目标库属主、且为 `qi_owner` 成员（`GRANT qi_owner TO <账号>`）；01/02 内部已 `SET ROLE qi_owner` |
-| 口令 | 本地一次性值（`.env` + `-v`） | 生产 secrets；切换日全员改密（A8），不搬旧哈希 |
-| 备份 | `backup.sh` 每日 `pg_dump -Fc` → 工作区 `_archive/backups/pg/`（保留 30 份，带 sha256 manifest）+ 计划任务 `QIPgDailyBackup`；恢复演练见下节 | RDS 自动备份 + PITR，每周 pg_dump 到 OSS |
+## 本地 vs 线上（P1-online：零成本方案 A = 魔搭容器内 PostgreSQL 17）
+| | 本地（本目录） | 线上（魔搭容器内 PG 17，`QI_DB_BACKEND=postgres`） | 可选未来（RDS，未启用） |
+|---|---|---|---|
+| 实例 | Docker `postgres:17-alpine`，仅 `127.0.0.1:5433`，无 TLS | 与 Streamlit 同 pod 的本地实例：Debian trixie `postgresql` 17，`127.0.0.1:5432`，PGDATA 在容器本地盘 `/var/lib/postgresql/qi-data`；只回环监听、`scram-sha-256`（`--auth-local=trust` 仅 unix socket） | RDS PG 17：`sslmode=verify-full`、白名单按 E9 |
+| 执行身份 | 超级用户 `postgres` | 容器内 `postgres`（`01_schema.sql` 建 5 角色；应用/ETL/只读各用各的角色连接串） | 无超级用户：执行账号需 CREATEROLE、目标库属主、`qi_owner` 成员 |
+| 口令 | 本地一次性值（`.env` + `-v`） | Studio Secrets `QI_PG_ADMIN_PW` / `QI_APP_PW` / `QI_ETL_PW` / `QI_RO_PW`（首次 enable 由工作流 `openssl rand -hex 16` 生成一次，永不覆盖、不打印）；entrypoint 拼 `QI_PG_DSN`（qi_app）与 `QI_PG_RO_DSN`（qi_dataagent_ro） | 生产 secrets；全员改密（A8） |
+| 数据来源 | 02_migrate 一次性灌库 | 首启：`02_migrate.py` 从本地 SQLite 迁移（`stock_history 194,145 / financials 4,680 / users 9 / predictions_log 799`）；之后每次重建：`pg_restore --clean --if-exists --single-transaction` 还原 `<snap>/pg/qi.dump` 并核对行数 | 同左 |
+| 备份 | `backup.sh` 每日 `pg_dump -Fc` → 工作区 `_archive/backups/pg/`（保留 30 份）+ 计划任务 `QIPgDailyBackup`；恢复演练见上节 | 容器内 `pg_bootstrap.py --watch`：启动即拍 + 写入指纹变化拍 dirty（5s 检查）+ 每 60s periodic + SIGTERM/app_exit 末次快照 → `/mnt/workspace/qi/snap/pg/qi.dump` + manifest(sha256/bytes/reason/row_counts)（ossfs 单文件持久卷，跨重建保留） | RDS 自动备份 + PITR，每周 pg_dump 到 OSS |
 
-相同之处：schema / 角色 / 权限 / GUC / 02–05 脚本完全复用；合并到 `main` 时 `QI_DB_BACKEND` 默认仍为 `sqlite`。
+相同之处：schema / 角色 / 权限 / GUC / 02–05 脚本完全复用；合并到 `main` 时 `QI_DB_BACKEND` 默认仍为 `sqlite`（线上是否走 PG 由 Studio 变量 `QI_DB_BACKEND` 决定，开关见下节）。
 
 ## 本地备份与恢复演练（QI-DL-044）
 
@@ -114,6 +115,38 @@ docker rm -f qi-pg-restore
 
 实测（2027-01-02，PG 17.12）：`qi_20270102_130513.dump`（5,094,225 B）还原到 `qi-pg-restore` 后，20 表 `04_reconcile.py` 全部 `mism=0`、行级 sha256 与源 SQLite 逐表相同、`RESULT: PASS — all tables bit-identical`；金标 `174,144,069,958.25` 按位一致；`03_verify.sql` 不变量 `predictions_dup_groups=0` / `login_orphans=0` / `usage_orphans=0`、`seq_last_value 165341 ≥ max_id 162944`。计划任务 `QIPgDailyBackup` 注册后手动触发 `LastTaskResult=0`，产出 `qi_20270102_131745.dump`（与手动备份同字节数；`pg_dump -Fc` 含生成时间头，sha256 每次不同属正常）。保留策略用假 `docker` shim 单测（`streamlit_app/tests/test_pg_backup_unit.py` ×4，含校验失败不落正式文件）。
 边界：计划任务运行前提是本地 PG 容器在运行（或 `deploy/pg/.env` 存在以便脚本自动 `compose up`）；本地 PG 容器为一次性实例时，机器重启后需先按上文命令序列拉起再依赖每日备份。
+
+## 线上容器内 PostgreSQL：切换开关与回滚（QI-DL-053 · 零成本方案 A）
+
+线上是否走 PG 只由一个 Studio 变量决定（`deploy/modelscope/entrypoint.sh` 门控 `if [ "${QI_DB_BACKEND:-sqlite}" = "postgres" ]`）：
+
+| Studio 配置 | 容器行为 |
+|---|---|
+| 不设 / `QI_DB_BACKEND=sqlite` | 默认 SQLite 路径（零变化）：`prepare_db` 快照还原 + 解压 `qi_data_db.gz` → 探针 → Streamlit；不启动 PG、无 `[pg]` 日志 |
+| `QI_DB_BACKEND=postgres` + Secrets `QI_PG_ADMIN_PW`/`QI_APP_PW`/`QI_ETL_PW`/`QI_RO_PW` | `[1.5/3]` 启动容器内 PG 17：`initdb` → `01_schema.sql` → 有合法快照（`<snap>/pg/qi.dump` + manifest sha256 匹配）则 `pg_restore` 还原并核对行数，否则 `02_migrate.py` 首次迁移 → `--watch` 后台快照；entrypoint 导出 `QI_PG_DSN`（qi_app）与 `QI_PG_RO_DSN`（qi_dataagent_ro，DataAgent 护栏层 2 要求）；停服 SIGTERM/app_exit 拍末次快照后 `pg_ctl stop` |
+
+**开关工作流**：`.github/workflows/studio-pg-switch.yml`（Actions → `Studio PG Switch (in-container PostgreSQL)` → Run workflow）。魔搭 OpenAPI 令牌只在 GitHub Actions Secrets，所以把「配 Studio Secrets / 改变量 / 触发重建 / 盯构建 / 验收」做成可审计的 `workflow_dispatch` 开关；与部署工作流同并发组 `modelscope-deploy`（`cancel-in-progress: false`，切换与重建串行）。
+
+| action | 行为 |
+|---|---|
+| `status` | 只读：打印 `QI_DB_BACKEND` 当前值、4 个 `QI_PG_*` 密钥是否存在、Studio 状态 |
+| `enable` | 缺的 `QI_PG_*_PW` 用 `openssl rand -hex 16` 生成（32 位 hex，满足 `[A-Za-z0-9_.-]`）POST 到 `/secrets`（已存在则保留、永不覆盖、不打印）→ `QI_DB_BACKEND=postgres`（POST/PUT `/variables`）→ POST `/deploy` → 60×30s 盯到 `Running` → 验 `/_stcore/health` 200 ok（浏览器 UA）+ 首页 200 + 解析容器 `logs/run` 当前 boot 段：必须有 `[pg] start done backend=postgres` 且出现「首次迁移完成」或「快照还原核对通过」；有 `[probe_env]` 行时还要求 `flags.QI_DB_BACKEND=postgres`、`secrets_present.QI_PG_DSN/QI_PG_RO_DSN/QI_PG_ADMIN_PW/QI_APP_PW/QI_ETL_PW/QI_RO_PW` 全为 `true` |
+| `disable` | `QI_DB_BACKEND=sqlite` → `/deploy` → 盯到 `Running` → 验 health 200 + 当前 boot 段不得出现 `start done backend=postgres`（回到默认 SQLite 路径） |
+
+```bash
+gh workflow run studio-pg-switch.yml -f action=status     # 先看状态
+gh workflow run studio-pg-switch.yml -f action=enable     # 切到容器内 PG（首次会生成 4 个口令并自动首次迁移）
+gh workflow run studio-pg-switch.yml -f action=disable    # 回滚到 SQLite
+gh run list --workflow=studio-pg-switch.yml --limit 3
+```
+
+**回滚 runbook（目标 ≤30 分钟）**
+1. 回滚前先导出 PG 期间新增/修改的用户：`pg_export_users.py` 尚未入库（QI-DL-053 遗留项）；未导出直接切回时，PG 期间新注册的账号会留在 PG 快照里而不会出现在 SQLite 的 `users.db`（SQLite 侧保留切换前快照）。当前线上无新注册写入时可跳过。
+2. `gh workflow run studio-pg-switch.yml -f action=disable`，等 run 绿色（重建 + 验收，镜像层缓存命中时数分钟；冷构建约 16–18 分钟）。
+3. 验收：`curl -A "Mozilla/5.0" https://gsym236998-quantinsight-pro.ms.show/_stcore/health` → `200 ok`；首页 200；容器日志无 `[pg]` 行；`/mnt/workspace/qi/snap/pg/qi.dump` 保留（PG 快照不删，便于再次 `enable` 直接还原）。
+4. 再次启用：`gh workflow run studio-pg-switch.yml -f action=enable` → 日志应出现 `还原 PG 快照 … 快照还原核对通过 … start done backend=postgres restored=True`（证明快照跨重建持久）。
+
+**边界**：单容器双进程（PG + Streamlit），pod 重建时同时重启 PG，RPO ≈ 最多 1 个周期（默认 60s 周期 + 5s 脏写检测 + SIGTERM 末次快照）；PGDATA 只在容器本地盘，`/mnt/workspace` 只放单文件 dump + manifest；`QI_AUDIT_SINK` 仍为默认 `sqlite`（审计落 `audit.db`，随 SQLite 快照持久），需要审计入库时再切 `pg`；容器内 PG 仅回环监听、无 TLS，连接不跨 pod；`deploy-modelscope.yml` 的变量同步只管理 `QI_PERSIST/QI_SNAP_*`，不会覆盖 `QI_DB_BACKEND`。
 
 ## 备注
 - 改 `02_migrate.py` 的 `TABLES` 后须重跑 `python gen_verify.py` 再生成 `03_verify.sql`；`04_reconcile.py` 与 02 共用同一份转换/去重代码。

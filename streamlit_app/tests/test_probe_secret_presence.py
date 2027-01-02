@@ -27,7 +27,7 @@ def test_secret_presence_is_bool_only_and_never_leaks_value(monkeypatch):
     assert all(isinstance(v, bool) for v in pres.values())
     assert "super-secret-value-xyz" not in json.dumps(pres)
     assert "LONGCAT_API_KEY" not in mod.QI_FLAG_KEYS  # 密钥类不得进明文 flags 白名单
-    assert mod.PROBE_VERSION == 6
+    assert mod.PROBE_VERSION == 7
 
 
 def test_main_reports_secrets_present_in_skipped_path(tmp_path, monkeypatch, capsys):
@@ -38,6 +38,6 @@ def test_main_reports_secrets_present_in_skipped_path(tmp_path, monkeypatch, cap
     out = capsys.readouterr().out
     line = [ln for ln in out.splitlines() if ln.startswith("[probe_env] ") and '"probe_version"' in ln][-1]
     data = json.loads(line[len("[probe_env] "):])
-    assert data["probe_version"] == 6
+    assert data["probe_version"] == 7
     assert data["env"]["secrets_present"]["LONGCAT_API_KEY"] is True
     assert "another-secret-value" not in out

@@ -58,14 +58,17 @@ _IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 DOWNLOAD_URL = "https://speed.cloudflare.com/__down?bytes={n}"
 TCP_TARGETS = {"tcp_8.8.8.8:53": ("8.8.8.8", 53), "tcp_1.1.1.1:80": ("1.1.1.1", 80)}
 
-PROBE_VERSION = 6
+PROBE_VERSION = 7
 # 回报的 QI_* 运行开关白名单——只放非敏感 flag，证明 Studio 明文变量真的注入了容器；
 # 任何密钥类变量都不得加入（密钥只回报"是否存在"布尔，见 secret_env_presence）
 QI_FLAG_KEYS = ("QI_PERSIST", "QI_SNAP_DIR", "QI_SNAP_INTERVAL", "QI_SNAP_INCLUDE_QI",
                 "QI_DB_BACKEND", "QI_FIN_BOOTSTRAP", "QI_AUDIT_SINK", "QI_PROBE_DIR")
 # QI-DL-042：只回报存在性（True/False），永不回报值——用于验证 Studio Secrets 真的以环境变量注入容器
+# QI-DL-053（v7）：补 QI_PG_*_PW / QI_PG_RO_DSN 存在性布尔——证明容器内 PG 的 4 个口令与只读 DSN
+# 由 Studio Secrets + entrypoint 正确注入（仍只回报 bool，绝不回报值）
 SECRET_ENV_KEYS = ("QWEN_API_KEY", "SENSENOVA_API_KEY", "STEPFUN_API_KEY", "LONGCAT_API_KEY",
-                   "SCNET_API_KEY", "LLM_API_KEY", "QVERIS_API_KEY", "QI_PG_DSN", "QI_SECRET_PROBE")
+                   "SCNET_API_KEY", "LLM_API_KEY", "QVERIS_API_KEY", "QI_PG_DSN", "QI_PG_RO_DSN",
+                   "QI_PG_ADMIN_PW", "QI_APP_PW", "QI_ETL_PW", "QI_RO_PW", "QI_SECRET_PROBE")
 
 
 def qi_flags() -> dict:
