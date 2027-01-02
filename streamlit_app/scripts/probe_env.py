@@ -81,9 +81,9 @@ def secret_env_presence() -> dict:
 CONTRACT_EXTRA_PACKAGES = ("scipy", "tzdata")
 # requirements.txt 缺失时的兜底清单（须与 streamlit_app/requirements.txt 的直接依赖一致）
 FALLBACK_REQUIREMENTS = (
-    "streamlit", "pandas", "numpy", "pyarrow", "sqlalchemy", "plotly", "akshare", "matplotlib", "openpyxl",
-    "snownlp", "jieba", "requests", "bcrypt", "rdflib", "xgboost", "scikit-learn", "shap",
-    "python-docx", "reportlab",
+    "streamlit", "pandas", "numpy", "pyarrow", "sqlalchemy", "psycopg", "sqlglot", "plotly", "akshare",
+    "matplotlib", "openpyxl", "snownlp", "jieba", "requests", "bcrypt", "rdflib", "xgboost",
+    "scikit-learn", "shap", "python-docx", "reportlab",
 )
 _REQ_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
 

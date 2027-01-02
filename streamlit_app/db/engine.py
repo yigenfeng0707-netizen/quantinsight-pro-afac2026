@@ -69,7 +69,8 @@ def build_sa_engine(settings: DBSettings, *, read_only: bool = False):
     分级（``stmt_read_ms`` / ``stmt_write_ms``，写封顶 ``PG_RW_STMT_TIMEOUT_MAX_MS``；预算 ≤0 时不下发，
     保留角色 GUC）。会话级 ``statement_timeout`` 会覆盖角色 GUC：调用方若把 ``pg_ro_dsn`` 指向
     ``qi_dataagent_ro`` 等带严格 GUC 的角色，需自行确保 ``stmt_read_ms`` 不放宽其预算（DataAgent 的
-    5s 强制护栏由 QI-DL-036 护栏层另行 ``SET LOCAL`` 兜底）。ro/rw 权限由 01_schema.sql 的 GRANT/GUC 保证。
+    5s 强制护栏已由 ``data_agent/sql_runner.py``（QI-DL-036）在事务内 ``SET LOCAL statement_timeout``
+    + ``SET TRANSACTION READ ONLY`` 兜底）。ro/rw 权限由 01_schema.sql 的 GRANT/GUC 保证。
     """
     if settings.backend == BACKEND_POSTGRES:
         dsn = settings.pg_ro_dsn if (read_only and settings.pg_ro_dsn) else settings.pg_dsn

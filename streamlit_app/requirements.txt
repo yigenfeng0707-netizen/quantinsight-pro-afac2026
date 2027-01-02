@@ -10,6 +10,8 @@ pyarrow==26.0.1
 sqlalchemy>=2.0.0
 # PG 后端（QI-DL-040）与容器内 SQLite→PG 首次迁移（02_migrate.py）驱动
 psycopg[binary]>=3.1.0
+# DataAgent 只读 SQL 护栏（QI-DL-036）：AST 解析白名单（纯 Python，无 C 扩展）
+sqlglot>=25.0.0
 # ---- 其余依赖：保持下限约束 ----
 plotly>=5.17.0
 akshare>=1.12.0
