@@ -16,7 +16,7 @@ from typing import Optional
 
 import numpy as np
 
-from features.parquet_cache import get_stock_history_df
+from ml.feature_store import load_history
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +28,12 @@ def evaluate_predictions(db, horizon: int = 20,
     if preds is None or len(preds) < min_pred:
         return None
 
-    # QI-DL-023：全表走 Parquet 缓存（缺失/过期自动回退 SQLite），再按原 SQL 做
-    # `WHERE close IS NOT NULL` 过滤与列投影，结果与改造前 read_sql 完全一致
-    hist = get_stock_history_df(db)
+    # QI-DL-065：统一走内容寻址层的读路由——PG db.scan_history()（psycopg3 二进制结果
+    # 协议，可选 QI_PG_COPY_BINARY=1 走 binary COPY）；SQLite 走 QI-DL-023 parquet 缓存。
+    # 再按原 SQL 做 `WHERE close IS NOT NULL` 过滤与列投影，数值语义不变。
+    hist = load_history(db)
+    if hist is None or hist.empty:
+        return None
     hist = hist.loc[hist["close"].notna(), ["code", "date", "close"]] \
         .reset_index(drop=True)
 
