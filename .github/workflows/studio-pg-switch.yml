@@ -13,8 +13,10 @@
 # 用法（GitHub → Actions → Studio PG Switch → Run workflow）：
 #   action=status   只读：查看 QI_DB_BACKEND 当前值、QI_PG_* 密钥是否就绪、Studio 状态
 #   action=enable   切到容器内 PG：缺的 QI_PG_*_PW 生成写入 Studio Secrets（已有保留）→
-#                   QI_DB_BACKEND=postgres → /deploy → 盯到 Running → 验 health/首页/容器 [pg] 日志
-#   action=disable  回滚到 SQLite：QI_DB_BACKEND=sqlite → /deploy → 盯到 Running → 验 health/日志无 PG
+#                   QI_DB_BACKEND=postgres + QI_AUDIT_SINK=pg（QI-DL-037 审计入 PG）→ /deploy → 盯到 Running →
+#                   验 health/首页/容器 [pg] 日志 + 探针 flags/secrets
+#   action=disable  回滚到 SQLite：QI_DB_BACKEND=sqlite + QI_AUDIT_SINK=sqlite → /deploy → 盯到 Running →
+#                   验 health/日志无 PG
 #                   （PG 期间新注册用户回滚前需先导出回灌，见 deploy/pg/README.md「线上切换与回滚」）
 #
 # 与 deploy-modelscope.yml 的关系：后者的「Sync Studio environment variables」只幂等同步它自己的
@@ -124,12 +126,18 @@ jobs:
           done
           echo "PG secrets provisioned (values never printed)"
 
-      # 变量即开关：enable → postgres；disable → sqlite（显式值，entrypoint 默认分支同样走 sqlite）
-      - name: Set QI_DB_BACKEND variable
+      # 变量即开关（QI-DL-037 起同时管审计 sink）：enable → QI_DB_BACKEND=postgres + QI_AUDIT_SINK=pg
+      # （审计写 PG audit.event_log）；disable → 两者都回 sqlite（审计回本地 audit.db，entrypoint 默认路径）。
+      # 幂等：值相同跳过；缺失 POST、已存在 409 退回 PUT。
+      - name: Set PG switch variables (QI_DB_BACKEND + QI_AUDIT_SINK)
         if: inputs.action != 'status'
         run: |
           set -euo pipefail
-          if [ "$ACTION" = "enable" ]; then want="postgres"; else want="sqlite"; fi
+          if [ "$ACTION" = "enable" ]; then
+            pairs="QI_DB_BACKEND=postgres QI_AUDIT_SINK=pg"
+          else
+            pairs="QI_DB_BACKEND=sqlite QI_AUDIT_SINK=sqlite"
+          fi
           base="https://modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO/variables"
           auth="Authorization: Bearer $MS_TOKEN"
           ua="Mozilla/5.0"
@@ -137,26 +145,33 @@ jobs:
           if ! echo "$current" | jq -e '.success == true' >/dev/null 2>&1; then
             echo "GET variables failed: ${current:0:300}"; exit 1
           fi
-          cur=$(echo "$current" | jq -r '.data.variables[]? | select(.key=="QI_DB_BACKEND") | .value' | head -1)
-          if [ "$cur" = "$want" ]; then
-            echo "ok QI_DB_BACKEND already $want (unchanged)"
-            exit 0
-          fi
-          desc="数据库后端开关（QI-DL-053 容器内 PG）：postgres=容器内置 PostgreSQL 17（快照还原/首次迁移），sqlite=默认 SQLite 路径；由 studio-pg-switch 工作流管理"
-          body=$(jq -nc --arg k QI_DB_BACKEND --arg v "$want" --arg d "$desc" '{key:$k,value:$v,description:$d}')
-          if [ -n "$cur" ]; then
-            code=$(curl -s -o /tmp/var.json -w "%{http_code}" -X PUT "$base" -H "$auth" -A "$ua" \
-              -H "Content-Type: application/json" -d "$body")
-          else
-            code=$(curl -s -o /tmp/var.json -w "%{http_code}" -X POST "$base" -H "$auth" -A "$ua" \
-              -H "Content-Type: application/json" -d "$body")
-            if [ "$code" = "409" ]; then   # 已存在（列表快照过期）：退回 PUT
+          for pair in $pairs; do
+            key="${pair%%=*}"; want="${pair#*=}"
+            cur=$(echo "$current" | jq -r --arg k "$key" '.data.variables[]? | select(.key==$k) | .value' | head -1)
+            if [ "$cur" = "$want" ]; then
+              echo "ok $key already $want (unchanged)"
+              continue
+            fi
+            if [ "$key" = "QI_DB_BACKEND" ]; then
+              desc="数据库后端开关（QI-DL-053 容器内 PG）：postgres=容器内置 PostgreSQL 17（快照还原/首次迁移），sqlite=默认 SQLite 路径；由 studio-pg-switch 工作流管理"
+            else
+              desc="审计 sink 开关（QI-DL-037）：pg=写 PG audit.event_log（随 QI_DB_BACKEND=postgres 启用），sqlite=本地 audit.db；由 studio-pg-switch 工作流管理"
+            fi
+            body=$(jq -nc --arg k "$key" --arg v "$want" --arg d "$desc" '{key:$k,value:$v,description:$d}')
+            if [ -n "$cur" ]; then
               code=$(curl -s -o /tmp/var.json -w "%{http_code}" -X PUT "$base" -H "$auth" -A "$ua" \
                 -H "Content-Type: application/json" -d "$body")
+            else
+              code=$(curl -s -o /tmp/var.json -w "%{http_code}" -X POST "$base" -H "$auth" -A "$ua" \
+                -H "Content-Type: application/json" -d "$body")
+              if [ "$code" = "409" ]; then   # 已存在（列表快照过期）：退回 PUT
+                code=$(curl -s -o /tmp/var.json -w "%{http_code}" -X PUT "$base" -H "$auth" -A "$ua" \
+                  -H "Content-Type: application/json" -d "$body")
+              fi
             fi
-          fi
-          { [ "$code" = "200" ] || [ "$code" = "201" ]; } || { echo "set QI_DB_BACKEND -> HTTP $code: $(head -c 300 /tmp/var.json)"; exit 1; }
-          echo "QI_DB_BACKEND: ${cur:-<unset>} -> $want"
+            { [ "$code" = "200" ] || [ "$code" = "201" ]; } || { echo "set $key -> HTTP $code: $(head -c 300 /tmp/var.json)"; exit 1; }
+            echo "$key: ${cur:-<unset>} -> $want"
+          done
 
       - name: Trigger deploy (rebuild with new env)
         if: inputs.action != 'status'
@@ -194,7 +209,7 @@ jobs:
       # 日志按「最后一次 [entrypoint] host= 起的当前 boot 段」解析（避免历史日志累积误判）：
       #   enable  ：必须出现 "start done backend=postgres"，且出现「首次迁移完成」或「快照还原核对通过」；
       #             有 [probe_env] 行时还要求 flags.QI_DB_BACKEND=postgres、secrets_present.QI_PG_DSN=true 且 4 个口令为 true
-      #   disable ：当前 boot 段不得出现 "start done backend=postgres"（回到默认 SQLite 路径）
+      #   disable ：当前 boot 段不得出现 "start done backend=postgres"，探针 flags 不得仍为 postgres/pg
       # 检查失败时打印 build 日志尾部便于定位。
       - name: Verify service health and container PG logs
         if: inputs.action != 'status'
@@ -269,6 +284,8 @@ jobs:
                   pres = probe.get("env", {}).get("secrets_present", {})
                   if flags.get("QI_DB_BACKEND") != "postgres":
                       problems.append(f"probe flags.QI_DB_BACKEND={flags.get('QI_DB_BACKEND')!r} != 'postgres'")
+                  if flags.get("QI_AUDIT_SINK") != "pg":
+                      problems.append(f"probe flags.QI_AUDIT_SINK={flags.get('QI_AUDIT_SINK')!r} != 'pg'")
                   for k in ("QI_PG_DSN", "QI_PG_RO_DSN", "QI_PG_ADMIN_PW", "QI_APP_PW", "QI_ETL_PW", "QI_RO_PW"):
                       if pres.get(k) is not True:
                           problems.append(f"probe secrets_present.{k}={pres.get(k)!r} != True")
@@ -279,6 +296,8 @@ jobs:
                   flags = probe.get("env", {}).get("flags", {})
                   if flags.get("QI_DB_BACKEND") == "postgres":
                       problems.append("probe flags.QI_DB_BACKEND still 'postgres' after disable")
+                  if flags.get("QI_AUDIT_SINK") == "pg":
+                      problems.append("probe flags.QI_AUDIT_SINK still 'pg' after disable")
           if problems:
               for p in problems:
                   print("::error::" + p)
