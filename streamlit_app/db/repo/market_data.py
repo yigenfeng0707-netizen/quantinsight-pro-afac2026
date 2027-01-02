@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -26,6 +27,37 @@ from db.repo.meta import upsert as meta_upsert   # 写事务内刷 data_meta（�
 from db.shim import apply_dict_shim, apply_frame_shim, date_to_str, json_loads_flexible, ts_to_str
 
 logger = logging.getLogger(__name__)
+
+# 多源日期归一（QI-DL-060）：akshare 融资融券返回 ``20261231``、宏观返回 ``2008年12月份``、直连返回
+# ``2024-01-03 15:00:00`` 等；PG 的 ``date`` 列不接受非 ISO 文本，统一归一为 ``YYYY-MM-DD``，无法识别返回 None。
+_YMD8_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+_YMD_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
+_YM_CN_RE = re.compile(r"^(\d{4})年(\d{1,2})月")
+_YM_RE = re.compile(r"^(\d{4})[-/](\d{1,2})$")
+
+
+def norm_date_str(v) -> Optional[str]:
+    """把多源日期文本归一为 ISO ``YYYY-MM-DD``；空 / 不可识别返回 None。"""
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v.strftime("%Y-%m-%d")
+    s = str(v).strip()
+    if not s or s.lower() in ("nan", "nat", "none"):
+        return None
+    m = _YMD8_RE.match(s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    m = _YMD_RE.match(s)
+    if m:
+        return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    m = _YM_CN_RE.match(s)
+    if m:
+        return f"{m.group(1)}-{int(m.group(2)):02d}-01"
+    m = _YM_RE.match(s)
+    if m:
+        return f"{m.group(1)}-{int(m.group(2)):02d}-01"
+    return None
 
 # ------------------------------------------------------------------ 读 SQL
 
@@ -249,17 +281,20 @@ class MarketDataRepository(Repository):
     }
     _HISTORY_COLS = ["code", "date", "open", "close", "high", "low", "volume", "amount", "pct_change", "turnover"]
 
-    _NORTHBOUND_COL_MAP = {"日期": "date", "当日净流入": "net_flow", "沪股通净流入": "sh_flow", "深股通净流入": "sz_flow"}
+    _NORTHBOUND_COL_MAP = {"日期": "date", "当日净流入": "net_flow", "当日成交净买额": "net_flow",
+                           "沪股通净流入": "sh_flow", "深股通净流入": "sz_flow"}
     _NORTHBOUND_ALT_MAP = {"date": "date", "north_net": "net_flow", "sh_net": "sh_flow", "sz_net": "sz_flow"}
     _NORTHBOUND_COLS = ["date", "net_flow", "sh_flow", "sz_flow"]
 
     _SECTOR_COL_MAP = {"板块名称": "sector_name", "名称": "sector_name", "行业": "sector_name",
-                       "涨跌幅": "change_pct", "净流入": "net_flow", "主力净流入": "net_flow",
+                       "涨跌幅": "change_pct", "行业-涨跌幅": "change_pct",
+                       "净流入": "net_flow", "主力净流入": "net_flow", "净额": "net_flow",
                        "领涨股": "lead_stock", "领涨股票": "lead_stock"}
     _SECTOR_ALT_MAP = {"sector_name": "sector_name", "change_pct": "change_pct", "net_amount": "net_flow", "lead_stock": "lead_stock"}
     _SECTOR_COLS = ["sector_name", "change_pct", "net_flow", "lead_stock"]
 
-    _MARGIN_COL_MAP = {"日期": "date", "融资买入额": "buy_amount", "融资偿还额": "sell_amount", "融资余额": "balance"}
+    _MARGIN_COL_MAP = {"日期": "date", "信用交易日期": "date", "融资买入额": "buy_amount",
+                        "融资偿还额": "sell_amount", "融资余额": "balance"}
     _MARGIN_ALT_MAP = {"date": "date", "buy_amount": "buy_amount", "sell_amount": "sell_amount", "balance": "balance"}
     _MARGIN_COLS = ["date", "buy_amount", "sell_amount", "balance"]
 
@@ -422,9 +457,16 @@ class MarketDataRepository(Repository):
             return 0
         write_df = self._map_columns(df, self._NORTHBOUND_COL_MAP, self._NORTHBOUND_ALT_MAP,
                                      fill_missing=True, required=self._NORTHBOUND_COLS)
-        write_df["date"] = write_df["date"].astype(str)
+        write_df["date"] = write_df["date"].map(norm_date_str)
+        write_df = write_df[write_df["date"].notna()]
+        # 原始 hist_em 帧在 2024-08-19 后净买额未披露（三列全 NaN）：全空行不落库，避免占住 date 主键
+        has_flow = write_df["net_flow"].notna() | write_df["sh_flow"].notna() | write_df["sz_flow"].notna()
+        write_df = write_df[has_flow]
         cols = self._NORTHBOUND_COLS
         payload = self._records(write_df, cols)
+        if not payload:
+            logger.warning("upsert_northbound_flow: 无有效日期，跳过")
+            return 0
         try:
             with self.write() as conn:
                 # 单条 ON CONFLICT DO NOTHING 原子跳过已有日期（兼容 PG date 类型，不再把 str 与 date 比较）
@@ -473,7 +515,7 @@ class MarketDataRepository(Repository):
             return 0
         write_df = self._map_columns(df, self._MARGIN_COL_MAP, self._MARGIN_ALT_MAP,
                                      fill_missing=True, required=self._MARGIN_COLS)
-        write_df["date"] = write_df["date"].astype(str).str[:10]
+        write_df["date"] = write_df["date"].map(norm_date_str)
         payload = [r for r in self._records(write_df, self._MARGIN_COLS) if r["date"]]
         try:
             with self.write() as conn:
@@ -495,8 +537,17 @@ class MarketDataRepository(Repository):
         """``{date: {main_flow, retail_flow, north_flow}}`` upsert；data_meta 写表级 COUNT(*)。"""
         if not data:
             return 0
-        payload = [{"date": str(d), "main_flow": v.get("main_flow"), "retail_flow": v.get("retail_flow"),
-                    "north_flow": v.get("north_flow")} for d, v in data.items()]
+        by_date = {}
+        for d, v in data.items():
+            d_norm = norm_date_str(d)
+            if d_norm is None or not isinstance(v, dict):
+                continue
+            by_date[d_norm] = {"date": d_norm, "main_flow": v.get("main_flow"), "retail_flow": v.get("retail_flow"),
+                               "north_flow": v.get("north_flow")}
+        payload = list(by_date.values())
+        if not payload:
+            logger.warning("upsert_fund_flow: 无有效日期，跳过")
+            return 0
         try:
             with self.write() as conn:
                 conn.execute(text(insert_into_sql(
@@ -569,7 +620,7 @@ class MarketDataRepository(Repository):
         if not data:
             return 0
         today = today or _today()
-        payload = {"date": today, "data_json": json.dumps(data, ensure_ascii=False, default=str), "updated_at": now or _now_iso()}
+        payload = {"date": today, "data_json": json.dumps(_json_safe(data), ensure_ascii=False, default=str), "updated_at": now or _now_iso()}
         try:
             with self.write() as conn:
                 conn.execute(text(insert_into_sql(
@@ -587,20 +638,23 @@ class MarketDataRepository(Repository):
         """写入宏观指数：``{indicator_name: {date: value}}`` 或 ``{indicator_name: value}``（当日）；data_meta 写表级 COUNT(*)。"""
         if not data:
             return 0
-        payload = []
+        by_key = {}  # 归一后同一 (date, indicator) 只保留最后一条，避免 PG ON CONFLICT DO UPDATE 同行二次冲突
         for key, val in data.items():
             if isinstance(val, dict):
                 for date_str, value in val.items():
-                    if value is not None:
+                    d_norm = norm_date_str(date_str)
+                    if value is not None and d_norm is not None:
                         try:
-                            payload.append({"date": str(date_str), "indicator_name": key, "value": float(value)})
+                            by_key[(d_norm, key)] = {"date": d_norm, "indicator_name": key, "value": float(value)}
                         except (ValueError, TypeError):
                             pass
             elif isinstance(val, (int, float)):
                 try:
-                    payload.append({"date": today or _today(), "indicator_name": key, "value": float(val)})
+                    d_today = today or _today()
+                    by_key[(d_today, key)] = {"date": d_today, "indicator_name": key, "value": float(val)}
                 except (ValueError, TypeError):
                     pass
+        payload = list(by_key.values())
         if not payload:
             logger.warning("upsert_macro_indices: 无有效数据")
             return 0
@@ -619,6 +673,21 @@ class MarketDataRepository(Repository):
 
 def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _json_safe(obj):
+    """递归把 NaN/±inf 浮点转 None。json.dumps 默认会写出 ``NaN`` 字面量（非标准 JSON），
+    akshare 宏观包里大量未发布值为 NaN，PG ``json`` 列会直接拒绝（invalid input syntax for type json）。"""
+    if isinstance(obj, float):
+        return None if (obj != obj or obj in (_INF, -_INF)) else obj
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
+_INF = float("inf")
 
 
 def _today() -> str:

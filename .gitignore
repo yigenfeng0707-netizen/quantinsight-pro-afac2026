@@ -236,6 +236,10 @@ logs_fin_bootstrap.log
 # 运行时模型注册产物（ml 包 walk-forward 生成，不入 payload）
 streamlit_app/models/
 
+# 数据刷新调度日志（refresh_data.py 写 ./logs/refresh.log，QI-DL-060）
+streamlit_app/logs/
+logs/
+
 # 演示视频帧与渲染脚本（本地素材）
 visualization/
 

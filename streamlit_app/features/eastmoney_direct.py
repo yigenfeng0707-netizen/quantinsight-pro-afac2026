@@ -35,6 +35,8 @@ from typing import Optional
 import pandas as pd
 import requests
 
+from features.refresh_frames import build_margin_frame, build_northbound_frame
+
 logger = logging.getLogger(__name__)
 
 # ============================================================================
@@ -637,9 +639,11 @@ def refresh_to_sqlite(db_path: str = None, full: bool = False) -> dict:
     try:
         df_spot = fetch_stock_spot()
         if df_spot is not None and len(df_spot) > 0:
-            db.upsert_stock_spot(df_spot, source="eastmoney")
-            results["stock_spot"] = True
-            print(f"  ✅ stock_spot (东方财富): {len(df_spot)} rows")
+            n = db.upsert_stock_spot(df_spot, source="eastmoney")
+            results["stock_spot"] = (n or 0) > 0  # QI-DL-060：成功 = 实际落库 > 0（清洗后为空不算成功）
+            print(f"  ✅ stock_spot (东方财富): {n} rows") if results["stock_spot"] else print("  ❌ stock_spot (东方财富): 落库 0 行")
+            if not results["stock_spot"]:
+                raise ValueError("东方财富行情落库 0 行")
         else:
             raise ValueError("东方财富 API 返回空数据")
     except Exception as e:
@@ -647,9 +651,9 @@ def refresh_to_sqlite(db_path: str = None, full: bool = False) -> dict:
         try:
             df_spot = _baostock_fetch_spot()
             if df_spot is not None and len(df_spot) > 0:
-                db.upsert_stock_spot(df_spot, source="baostock")
-                results["stock_spot"] = True
-                print(f"  ✅ stock_spot (Baostock): {len(df_spot)} rows")
+                n = db.upsert_stock_spot(df_spot, source="baostock")
+                results["stock_spot"] = (n or 0) > 0
+                print(f"  ✅ stock_spot (Baostock): {n} rows") if results["stock_spot"] else print("  ❌ stock_spot (Baostock): 落库 0 行")
             else:
                 results["stock_spot"] = False
                 print("  ❌ stock_spot: 所有数据源均失败")
@@ -663,23 +667,23 @@ def refresh_to_sqlite(db_path: str = None, full: bool = False) -> dict:
     print("📊 [2/6] 拉取北向资金...")
     try:
         df_nb = fetch_northbound_flow(days=60)
-        if df_nb is not None and len(df_nb) > 0:
-            db.upsert_northbound_flow(df_nb)
-            results["northbound_flow"] = True
-            print(f"  ✅ northbound_flow (东方财富): {len(df_nb)} rows")
-        else:
+        if df_nb is None or len(df_nb) == 0:
             raise ValueError("东方财富北向资金返回空")
+        n = db.upsert_northbound_flow(df_nb)
+        # 北向为追加语义（ON CONFLICT DO NOTHING）：重跑 0 新增 = 无新披露数据，属正常
+        results["northbound_flow"] = True
+        print(f"  ✅ northbound_flow (东方财富): 新增 {n} rows")
     except Exception as e:
         logger.info("东方财富北向资金失败 (%s), 尝试 Baostock...", e)
         try:
             df_nb = _baostock_fetch_northbound(days=60)
-            if df_nb is not None and len(df_nb) > 0:
-                db.upsert_northbound_flow(df_nb)
-                results["northbound_flow"] = True
-                print(f"  ✅ northbound_flow (Baostock): {len(df_nb)} rows")
-            else:
+            if df_nb is None or len(df_nb) == 0:
                 results["northbound_flow"] = False
                 print("  ❌ northbound_flow: 所有数据源均失败")
+            else:
+                n = db.upsert_northbound_flow(df_nb)
+                results["northbound_flow"] = True
+                print(f"  ✅ northbound_flow (Baostock): 新增 {n} rows")
         except Exception as e2:
             results["northbound_flow"] = False
             print(f"  ❌ northbound_flow: {e2}")
@@ -691,9 +695,11 @@ def refresh_to_sqlite(db_path: str = None, full: bool = False) -> dict:
     try:
         df_sector = fetch_sector_flow()
         if df_sector is not None and len(df_sector) > 0:
-            db.upsert_sector_flow(df_sector)
-            results["sector_flow"] = True
-            print(f"  ✅ sector_flow (东方财富): {len(df_sector)} rows")
+            n = db.upsert_sector_flow(df_sector)
+            results["sector_flow"] = (n or 0) > 0
+            print(f"  ✅ sector_flow (东方财富): {n} rows") if results["sector_flow"] else print("  ❌ sector_flow (东方财富): 落库 0 行")
+            if not results["sector_flow"]:
+                raise ValueError("东方财富板块落库 0 行")
         else:
             raise ValueError("东方财富板块返回空")
     except Exception as e:
@@ -701,9 +707,9 @@ def refresh_to_sqlite(db_path: str = None, full: bool = False) -> dict:
         try:
             df_sector = _baostock_fetch_sector_flow()
             if df_sector is not None and len(df_sector) > 0:
-                db.upsert_sector_flow(df_sector)
-                results["sector_flow"] = True
-                print(f"  ✅ sector_flow (Baostock): {len(df_sector)} rows")
+                n = db.upsert_sector_flow(df_sector)
+                results["sector_flow"] = (n or 0) > 0
+                print(f"  ✅ sector_flow (Baostock): {n} rows") if results["sector_flow"] else print("  ❌ sector_flow (Baostock): 落库 0 行")
             else:
                 results["sector_flow"] = False
                 print("  ❌ sector_flow: 所有数据源均失败")
@@ -729,9 +735,9 @@ def refresh_to_sqlite(db_path: str = None, full: bool = False) -> dict:
                         "north_flow": _safe_float(row.get("net_flow", row.get("当日净流入"))),
                     }
             if fund_data:
-                db.upsert_fund_flow(fund_data)
-                results["fund_flow"] = True
-                print(f"  ✅ fund_flow: {len(fund_data)} rows")
+                n = db.upsert_fund_flow(fund_data)
+                results["fund_flow"] = (n or 0) > 0
+                print(f"  ✅ fund_flow: {n} rows")
             else:
                 results["fund_flow"] = False
                 print("  ❌ fund_flow: 无有效数据")
@@ -749,9 +755,11 @@ def refresh_to_sqlite(db_path: str = None, full: bool = False) -> dict:
     try:
         df_margin = fetch_margin_trading(days=60)
         if df_margin is not None and len(df_margin) > 0:
-            db.upsert_margin_trading(df_margin)
-            results["margin_trading"] = True
-            print(f"  ✅ margin_trading (东方财富): {len(df_margin)} rows")
+            n = db.upsert_margin_trading(df_margin)
+            results["margin_trading"] = (n or 0) > 0
+            print(f"  ✅ margin_trading (东方财富): {n} rows") if results["margin_trading"] else print("  ❌ margin_trading (东方财富): 落库 0 行")
+            if not results["margin_trading"]:
+                raise ValueError("东方财富融资融券落库 0 行")
         else:
             raise ValueError("东方财富融资融券返回空")
     except Exception as e:
@@ -759,9 +767,9 @@ def refresh_to_sqlite(db_path: str = None, full: bool = False) -> dict:
         try:
             df_margin = _baostock_fetch_margin(days=60)
             if df_margin is not None and len(df_margin) > 0:
-                db.upsert_margin_trading(df_margin)
-                results["margin_trading"] = True
-                print(f"  ✅ margin_trading (Baostock): {len(df_margin)} rows")
+                n = db.upsert_margin_trading(df_margin)
+                results["margin_trading"] = (n or 0) > 0
+                print(f"  ✅ margin_trading (Baostock): {n} rows") if results["margin_trading"] else print("  ❌ margin_trading (Baostock): 落库 0 行")
             else:
                 results["margin_trading"] = False
                 print("  ❌ margin_trading: 所有数据源均失败")
@@ -1110,18 +1118,12 @@ def _baostock_fetch_northbound(days: int = 60) -> Optional[pd.DataFrame]:
                 if api_name == "stock_hsgt_north_net_flow_in_em":
                     df = func(symbol="北向")
                 elif api_name == "stock_hsgt_hist_em":
-                    # 合并沪股通+深股通
+                    # 合并沪股通+深股通（QI-DL-060：用 当日成交净买额，仅保留有披露的日期，
+                    # 不再把未披露日期 fillna(0) 写成假 0）
                     df_sh = func(symbol="沪股通")
                     df_sz = func(symbol="深股通")
-                    if df_sh is not None and df_sz is not None:
-                        # 按日期对齐求和
-                        col = "当日资金流入" if "当日资金流入" in df_sh.columns else "当日净流入"
-                        df_sh = df_sh[["日期", col]].rename(columns={col: "沪股通净流入"})
-                        df_sz = df_sz[["日期", col]].rename(columns={col: "深股通净流入"})
-                        df = df_sh.merge(df_sz, on="日期", how="outer")
-                        df["当日净流入"] = df["沪股通净流入"].fillna(0) + df["深股通净流入"].fillna(0)
-                        df = df[["日期", "当日净流入", "沪股通净流入", "深股通净流入"]]
-                    else:
+                    df = build_northbound_frame(df_sh, df_sz)
+                    if df is None:
                         continue
                 else:
                     df = func()
@@ -1164,13 +1166,16 @@ def _baostock_fetch_sector_flow() -> Optional[pd.DataFrame]:
     """
     try:
         import akshare as ak
-        # 尝试行业板块接口
-        for api_name in ["stock_board_industry_name_em", "stock_sector_spot"]:
+        # 尝试行业板块接口（QI-DL-060：东财行业板块 → 同花顺行业资金流 → 新浪行业板块，
+        # 三者的列名均由仓库层 _SECTOR_COL_MAP 兼容映射）
+        for api_name, kwargs in [("stock_board_industry_name_em", {}),
+                                 ("stock_fund_flow_industry", {"symbol": "即时"}),
+                                 ("stock_sector_spot", {})]:
             try:
                 func = getattr(ak, api_name, None)
                 if func is None:
                     continue
-                df = func()
+                df = func(**kwargs)
                 if df is not None and len(df) > 0:
                     logger.info("Baostock 板块 (akshare %s): %d rows", api_name, len(df))
                     return df
@@ -1224,8 +1229,10 @@ def _baostock_fetch_margin(days: int = 60) -> Optional[pd.DataFrame]:
                 else:
                     df = func(date=datetime.now().strftime("%Y%m%d"))
                 if df is not None and len(df) > 0:
-                    logger.info("Baostock 融资融券 (akshare %s): %d rows", api_name, len(df))
-                    return df
+                    # QI-DL-060：上交所汇总需日期归一 + 融资偿还额反推；无法识别列时原样返回交给仓库层列映射
+                    framed = build_margin_frame(df)
+                    logger.info("Baostock 融资融券 (akshare %s): %d rows", api_name, len(framed if framed is not None else df))
+                    return framed if framed is not None else df
             except Exception as e:
                 logger.debug("akshare %s 失败: %s", api_name, e)
                 continue

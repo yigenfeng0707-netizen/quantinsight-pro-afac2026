@@ -3,8 +3,8 @@
 QuantInsight Pro - 数据刷新脚本
 =================================
 
-从东方财富直连 HTTP API / akshare 拉取数据并写入 SQLite 缓存.
-设计为 cron 定时任务运行.
+从东方财富直连 HTTP API / akshare 拉取数据并写入数据库（SQLite 默认 / PG：``QI_DB_BACKEND=postgres`` + ``QI_PG_DSN``）。
+设计为 cron 定时任务运行（Windows 无 cron 时可用内置调度 ``--schedule``）。
 
 数据源优先级:
 1. 东方财富直连 HTTP API (推荐, 服务器可用)
@@ -13,25 +13,30 @@ QuantInsight Pro - 数据刷新脚本
 用法:
     python refresh_data.py           # 快速模式 (~30s): 行情/资金流/宏观
     python refresh_data.py --full    # 完整模式 (~5min): 含 Top100 个股历史
+    python refresh_data.py --schedule  # 内置调度: 工作日 09:00-15:30 每 30 分钟快速 + 16:00 完整
 
 Cron 示例（路径按实际部署位置替换；QI-DL-020：原阿里云 ECS /opt/quantinsight 路径已随 ECS 退役删除）:
     # 工作日每 30 分钟刷新行情
     */30 9-15 * * 1-5 cd <deploy_root> && python streamlit_app/refresh_data.py >> <deploy_root>/logs/refresh.log 2>&1
     # 每日收盘后完整刷新
     0 16 * * 1-5 cd <deploy_root> && python streamlit_app/refresh_data.py --full >> <deploy_root>/logs/refresh.log 2>&1
+    # 落本地/训练机 PG（QI-DL-060）：同一条 cron 前加 QI_DB_BACKEND=postgres QI_PG_DSN=postgresql://qi_etl:<pw>@127.0.0.1:5433/qi
+    # 每次运行末行输出 ``[refresh] {...}`` JSON 汇总（ok / steps / rows / backend / elapsed_s），便于 grep 与采集
 
-版本: 2.0
-日期: 2026-06-16
+版本: 2.1
+日期: 2027-01-02
 License: MIT
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+import os
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 # 将 streamlit_app 目录加入 sys.path, 以便导入 features 模块
@@ -39,6 +44,10 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+import pandas as pd
+
+import features.refresh_frames as RF
+from db.repo.market_data import norm_date_str
 from features.sqlite_data_layer import QIDataDB
 
 # ============================================================================
@@ -73,6 +82,11 @@ logger = logging.getLogger(__name__)
 # 主刷新逻辑: 优先使用东方财富直连 API
 # ============================================================================
 
+def _backend_name() -> str:
+    """当前写入后端（仅用于日志汇总；真实后端由 QIDataDB 依据同一环境变量解析）。"""
+    return (os.environ.get("QI_DB_BACKEND") or "sqlite").strip().lower()
+
+
 def refresh_all(full: bool = False) -> bool:
     """刷新所有数据
 
@@ -89,7 +103,10 @@ def refresh_all(full: bool = False) -> bool:
     print(f"\n{'='*60}")
     print(f"QuantInsight Pro - 数据刷新 {'[完整模式]' if full else '[快速模式]'}")
     print(f"开始时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"写入后端: {_backend_name()}")
     print(f"{'='*60}\n")
+
+    counts: dict = {}  # 各步骤实际写入行数（用于 [refresh] 汇总，QI-DL-060）
 
     # 优先使用东方财富直连 API, 失败则回退到 akshare (新浪数据源)
     try:
@@ -100,7 +117,7 @@ def refresh_all(full: bool = False) -> bool:
         if not all(results.values()):
             failed = [k for k, v in results.items() if not v]
             print(f"⚠️ 东方财富部分失败: {failed}, 使用 akshare 补充...")
-            akshare_results = _refresh_via_akshare(full=full, only_steps=failed)
+            akshare_results = _refresh_via_akshare(full=full, only_steps=failed, counts=counts)
             for k, v in akshare_results.items():
                 if v:
                     results[k] = True
@@ -108,22 +125,23 @@ def refresh_all(full: bool = False) -> bool:
         _refresh_qveris_fallback(results, full=full)
     except ImportError as e:
         logger.warning("东方财富直连模块不可用: %s, 回退到 akshare", e)
-        results = _refresh_via_akshare(full=full)
+        results = _refresh_via_akshare(full=full, counts=counts)
         _refresh_qveris_fallback(results, full=full)
     except Exception as e:
         logger.warning("东方财富直连刷新失败: %s, 回退到 akshare", e)
-        results = _refresh_via_akshare(full=full)
+        results = _refresh_via_akshare(full=full, counts=counts)
         _refresh_qveris_fallback(results, full=full)
+
+    # stock_spot 为空时先用历史 K 线最新价回填 (演示/离线兜底)；
+    # 放在扩展数据源之前：市场宽度 (涨跌停) 与概念板块依赖 spot 计算真实值而非静态兜底（QI-DL-060）
+    _ensure_stock_spot_from_history(results, counts=counts)
 
     # 扩展数据源: 概念板块 / 市场宽度 / 宏观快照
     try:
-        ext_results = _refresh_extended_sources()
+        ext_results = _refresh_extended_sources(counts=counts)
         results.update(ext_results)
     except Exception as e:
         logger.warning("扩展数据源刷新失败: %s", e)
-
-    # stock_spot 仍为空时，用历史 K 线最新价回填 (演示/离线兜底)
-    _ensure_stock_spot_from_history(results)
 
     # 汇总
     elapsed = time.time() - start_time
@@ -138,10 +156,23 @@ def refresh_all(full: bool = False) -> bool:
         print(f"  {status} {name}")
     print(f"{'='*60}\n")
 
+    summary = {
+        "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "full": bool(full),
+        "ok": bool(all_ok),
+        "success": success,
+        "total": total,
+        "elapsed_s": round(elapsed, 2),
+        "backend": _backend_name(),
+        "steps": {k: bool(v) for k, v in results.items()},
+        "rows": counts,
+    }
+    print("[refresh] " + json.dumps(summary, ensure_ascii=False, default=str))
+
     return all_ok
 
 
-def _ensure_stock_spot_from_history(results: dict) -> None:
+def _ensure_stock_spot_from_history(results: dict, counts: dict = None) -> None:
     """实时行情 API 失败或清洗后无数据时，用 stock_history 最新 K 线回填 stock_spot（只走仓库层，跨后端）"""
     db = QIDataDB()
     try:
@@ -158,11 +189,13 @@ def _ensure_stock_spot_from_history(results: dict) -> None:
         results["stock_spot"] = False
         return
 
-    db.upsert_stock_spot_rows(spot, source="history_latest")
+    written = db.upsert_stock_spot_rows(spot, source="history_latest")
     after = db.get_stock_spot()
     count = 0 if after is None else len(after)
     if count > 0:
         results["stock_spot"] = True
+        if counts is not None:
+            counts["stock_spot"] = int(written)
         print(f"  ✅ stock_spot (history 回填): {count} rows")
     else:
         results["stock_spot"] = False
@@ -181,14 +214,22 @@ def _refresh_qveris_fallback(results: dict, full: bool = False) -> None:
 
     if not results.get("stock_spot"):
         print("📡 QVeris 兜底: 更新 Top50 实时行情...")
-        ok = refresh_spot_to_sqlite(top_n=50)
+        try:
+            ok = refresh_spot_to_sqlite(top_n=50)
+        except Exception as e:
+            logger.warning("QVeris spot 兜底失败: %s", e)
+            ok = False
         if ok:
             results["stock_spot"] = True
             print("  ✅ stock_spot (QVeris 部分更新)")
 
     if full and not results.get("stock_history"):
         print("📡 QVeris 兜底: 同步 Top100 历史 K 线 (消耗积分, 较慢)...")
-        hist = sync_historical_to_sqlite(top_n=100)
+        try:
+            hist = sync_historical_to_sqlite(top_n=100)
+        except Exception as e:
+            logger.warning("QVeris 历史兜底失败: %s", e)
+            hist = {"success": 0}
         if hist.get("success", 0) > 0:
             results["stock_history"] = True
             print(f"  ✅ stock_history (QVeris): {hist['success']} 成功, {hist['fail']} 失败")
@@ -228,7 +269,7 @@ def _macro_bundle_to_indices(bundle: dict) -> dict:
     return macro_data
 
 
-def _refresh_extended_sources(db: QIDataDB = None) -> dict:
+def _refresh_extended_sources(db: QIDataDB = None, counts: dict = None) -> dict:
     """刷新 extended_data_sources 提供的补充数据类型"""
     from features.extended_data_sources import (
         fetch_concept_boards,
@@ -238,6 +279,8 @@ def _refresh_extended_sources(db: QIDataDB = None) -> dict:
 
     if db is None:
         db = QIDataDB()
+    if counts is None:
+        counts = {}
 
     results = {}
 
@@ -245,9 +288,10 @@ def _refresh_extended_sources(db: QIDataDB = None) -> dict:
     try:
         res = fetch_concept_boards(top_n=100)
         if res.ok and res.data is not None and not res.data.empty:
-            db.upsert_concept_board(res.data, source=res.source)
+            n = db.upsert_concept_board(res.data, source=res.source)
+            counts["concept_board"] = int(n)
             results["concept_board"] = True
-            print(f"  ✅ concept_board ({res.source}): {len(res.data)} rows")
+            print(f"  ✅ concept_board ({res.source}): {n} rows")
         else:
             results["concept_board"] = False
             print(f"  ❌ concept_board: {res.error or '无数据'}")
@@ -259,7 +303,8 @@ def _refresh_extended_sources(db: QIDataDB = None) -> dict:
     try:
         res = fetch_limit_stats()
         if res.ok and isinstance(res.data, dict):
-            db.upsert_market_breadth(res.data, source=res.source)
+            n = db.upsert_market_breadth(res.data, source=res.source)
+            counts["market_breadth"] = int(n)
             results["market_breadth"] = True
             print(f"  ✅ market_breadth ({res.source}): {res.data}")
         else:
@@ -273,10 +318,11 @@ def _refresh_extended_sources(db: QIDataDB = None) -> dict:
     try:
         res = fetch_macro_bundle()
         if res.ok and isinstance(res.data, dict):
-            db.upsert_macro_snapshot(res.data, source=res.source)
+            n = db.upsert_macro_snapshot(res.data, source=res.source)
+            counts["macro_snapshot"] = int(n)
             macro_indices = _macro_bundle_to_indices(res.data)
             if macro_indices:
-                db.upsert_macro_indices(macro_indices)
+                counts["macro_indices"] = int(db.upsert_macro_indices(macro_indices))
             results["macro_snapshot"] = True
             print(f"  ✅ macro_snapshot ({res.source}): {len(res.data)} keys")
         else:
@@ -292,10 +338,6 @@ def _refresh_extended_sources(db: QIDataDB = None) -> dict:
 # ============================================================================
 # akshare 回退 (本地开发用)
 # ============================================================================
-
-import os
-import json
-import pandas as pd
 
 _USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -333,14 +375,41 @@ def _akshare_call_with_retry(func, *args, max_retries=3, **kwargs):
     return None
 
 
-def _refresh_via_akshare(full: bool = False, only_steps: list = None) -> dict:
+def _num(v):
+    """任意标量 → float | None（NaN / 非数值 → None）。"""
+    return RF.num(v)
+
+
+def _hsgt_net_series(df) -> dict:
+    """沪股通 / 深股通历史 DataFrame → ``{YYYY-MM-DD: 当日成交净买额}``；无法识别列 → {}。"""
+    return RF.hsgt_net_series(df)
+
+
+def _build_northbound_frame(sh_df, sz_df):
+    """沪股通 + 深股通 → northbound_flow 写入帧（列：日期 / 当日净流入 / 沪股通净流入 / 深股通净流入）。
+    仅保留至少一侧有净买额的日期（交易所自 2024-08-19 起不再披露北向当日净买额，近期为 NaN）。"""
+    return RF.build_northbound_frame(sh_df, sz_df)
+
+
+def _build_fund_flow_dict(df) -> dict:
+    """``ak.stock_market_fund_flow()`` → ``{YYYY-MM-DD: {main_flow, retail_flow, north_flow}}``（单位：元）。"""
+    return RF.build_fund_flow_dict(df)
+
+
+def _build_margin_frame(df):
+    """上交所两融汇总 → margin_trading 写入帧（日期归一 + 融资偿还额反推）。"""
+    return RF.build_margin_frame(df)
+
+
+def _refresh_via_akshare(full: bool = False, only_steps: list = None, counts: dict = None) -> dict:
     """使用 akshare 刷新数据 (回退方案)
 
     Args:
         full: 是否执行完整模式 (含 Top100 个股历史)
         only_steps: 仅刷新指定步骤 (None 表示全部刷新).
                     可选值: stock_spot / northbound_flow / sector_flow /
-                    fund_flow / margin_trading / stock_history
+                    fund_flow / margin_trading / stock_history / stock_profile / macro_indices
+        counts: 可选输出字典，记录各步骤实际写入行数（供 ``[refresh]`` 汇总）
     """
     try:
         import akshare as ak
@@ -350,6 +419,8 @@ def _refresh_via_akshare(full: bool = False, only_steps: list = None) -> dict:
 
     db = QIDataDB()
     results = {}
+    if counts is None:
+        counts = {}
 
     def _should_run(step_name: str) -> bool:
         """判断是否需要执行该步骤"""
@@ -365,9 +436,10 @@ def _refresh_via_akshare(full: bool = False, only_steps: list = None) -> dict:
         try:
             df = _akshare_call_with_retry(ak.stock_zh_a_spot_em)
             if df is not None:
-                db.upsert_stock_spot(df)
+                n = db.upsert_stock_spot(df)
+                counts["stock_spot"] = int(n)
                 results["stock_spot"] = True
-                print(f"  ✅ stock_spot: {len(df)} rows")
+                print(f"  ✅ stock_spot: {n} rows")
             else:
                 results["stock_spot"] = False
                 print("  ❌ stock_spot: 获取失败")
@@ -375,31 +447,20 @@ def _refresh_via_akshare(full: bool = False, only_steps: list = None) -> dict:
             results["stock_spot"] = False
             print(f"  ❌ stock_spot: {e}")
 
-    # Step 2: 北向资金
+    # Step 2: 北向资金（沪股通 + 深股通历史合并；交易所自 2024-08-19 起不再披露当日净买额）
     if not _should_run("northbound_flow"):
         logger.info("跳过 northbound_flow (不在 only_steps 列表)")
     else:
         print("📊 [2/6] akshare: 北向资金...")
         try:
-            # 尝试多种 akshare API 名称 (不同版本名称不同)
-            df = None
-            for api_name in ["stock_hsgt_north_net_flow_in_em", "stock_hsgt_hist_em"]:
-                try:
-                    func = getattr(ak, api_name, None)
-                    if func is not None:
-                        if api_name == "stock_hsgt_north_net_flow_in_em":
-                            df = _akshare_call_with_retry(func, symbol="北向")
-                        else:
-                            df = _akshare_call_with_retry(func, symbol="沪股通")
-                        if df is not None:
-                            break
-                except Exception:
-                    continue
-
-            if df is not None:
-                db.upsert_northbound_flow(df)
+            sh_df = _akshare_call_with_retry(ak.stock_hsgt_hist_em, symbol="沪股通")
+            sz_df = _akshare_call_with_retry(ak.stock_hsgt_hist_em, symbol="深股通")
+            frame = _build_northbound_frame(sh_df, sz_df)
+            if frame is not None and not frame.empty:
+                n = db.upsert_northbound_flow(frame)
+                counts["northbound_flow"] = int(n)
                 results["northbound_flow"] = True
-                print(f"  ✅ northbound_flow: {len(df)} rows")
+                print(f"  ✅ northbound_flow: {len(frame)} rows (新增 {n})")
             else:
                 results["northbound_flow"] = False
                 print("  ❌ northbound_flow: 获取失败")
@@ -407,17 +468,20 @@ def _refresh_via_akshare(full: bool = False, only_steps: list = None) -> dict:
             results["northbound_flow"] = False
             print(f"  ❌ northbound_flow: {e}")
 
-    # Step 3: 板块资金流
+    # Step 3: 板块资金流（东财行业板块 → 同花顺行业资金流回退；两者列名均由仓库层列映射兼容）
     if not _should_run("sector_flow"):
         logger.info("跳过 sector_flow (不在 only_steps 列表)")
     else:
         print("📊 [3/6] akshare: 板块资金流...")
         try:
             df = _akshare_call_with_retry(ak.stock_board_industry_name_em)
+            if df is None:
+                df = _akshare_call_with_retry(ak.stock_fund_flow_industry, symbol="即时")
             if df is not None:
-                db.upsert_sector_flow(df)
+                n = db.upsert_sector_flow(df)
+                counts["sector_flow"] = int(n)
                 results["sector_flow"] = True
-                print(f"  ✅ sector_flow: {len(df)} rows")
+                print(f"  ✅ sector_flow: {n} rows")
             else:
                 results["sector_flow"] = False
                 print("  ❌ sector_flow: 获取失败")
@@ -425,7 +489,7 @@ def _refresh_via_akshare(full: bool = False, only_steps: list = None) -> dict:
             results["sector_flow"] = False
             print(f"  ❌ sector_flow: {e}")
 
-    # Step 4: 资金流向
+    # Step 4: 资金流向（按列名取 主力/中单/小单净额，不再按位置 iloc 取列）
     if not _should_run("fund_flow"):
         logger.info("跳过 fund_flow (不在 only_steps 列表)")
     else:
@@ -433,19 +497,15 @@ def _refresh_via_akshare(full: bool = False, only_steps: list = None) -> dict:
         try:
             df = _akshare_call_with_retry(ak.stock_market_fund_flow)
             if df is not None:
-                data = {}
-                for _, row in df.iterrows():
-                    date_str = str(row.iloc[0]) if len(row) > 0 else None
-                    if date_str is None:
-                        continue
-                    data[date_str] = {
-                        "main_flow": float(row.iloc[1]) if len(row) > 1 and pd.notna(row.iloc[1]) else None,
-                        "retail_flow": float(row.iloc[2]) if len(row) > 2 and pd.notna(row.iloc[2]) else None,
-                        "north_flow": float(row.iloc[3]) if len(row) > 3 and pd.notna(row.iloc[3]) else None,
-                    }
-                db.upsert_fund_flow(data)
-                results["fund_flow"] = True
-                print(f"  ✅ fund_flow: {len(data)} rows")
+                data = _build_fund_flow_dict(df)
+                if data:
+                    n = db.upsert_fund_flow(data)
+                    counts["fund_flow"] = int(n)
+                    results["fund_flow"] = True
+                    print(f"  ✅ fund_flow: {n} rows")
+                else:
+                    results["fund_flow"] = False
+                    print("  ❌ fund_flow: 无有效行")
             else:
                 results["fund_flow"] = False
                 print("  ❌ fund_flow: 获取失败")
@@ -466,19 +526,18 @@ def _refresh_via_akshare(full: bool = False, only_steps: list = None) -> dict:
             except Exception as em_err:
                 logger.debug("eastmoney margin: %s", em_err)
             if df is None:
-                for source_func, source_name in [
-                    (lambda: ak.stock_margin_sse(start_date=(datetime.now() - timedelta(days=60)).strftime("%Y%m%d"),
-                                               end_date=datetime.now().strftime("%Y%m%d")), "上交所汇总"),
-                ]:
-                    df = _akshare_call_with_retry(source_func)
-                    if df is not None:
-                        logger.info("融资融券数据来源: %s", source_name)
-                        break
+                sse_df = _akshare_call_with_retry(
+                    ak.stock_margin_sse,
+                    start_date=(datetime.now() - timedelta(days=60)).strftime("%Y%m%d"),
+                    end_date=datetime.now().strftime("%Y%m%d"),
+                )
+                df = _build_margin_frame(sse_df)
 
-            if df is not None:
-                db.upsert_margin_trading(df)
+            if df is not None and not df.empty:
+                n = db.upsert_margin_trading(df)
+                counts["margin_trading"] = int(n)
                 results["margin_trading"] = True
-                print(f"  ✅ margin_trading: {len(df)} rows")
+                print(f"  ✅ margin_trading: {n} rows")
             else:
                 results["margin_trading"] = False
                 print("  ❌ margin_trading: 获取失败")
@@ -526,6 +585,7 @@ def _refresh_via_akshare(full: bool = False, only_steps: list = None) -> dict:
                         logger.warning("stock_history (%s) 失败: %s", code, e)
 
                 results["stock_history"] = fail_count < success_count
+                counts["stock_history"] = int(success_count)
                 print(f"  ✅ stock_history: 成功 {success_count}, 失败 {fail_count}")
             else:
                 results["stock_history"] = False
@@ -582,6 +642,7 @@ def _refresh_via_akshare(full: bool = False, only_steps: list = None) -> dict:
                         logger.warning("stock_profile (%s) 失败: %s", code, e)
 
                 results["stock_profile"] = success_count > 0
+                counts["stock_profile"] = int(success_count)
                 print(f"  ✅ stock_profile: 成功 {success_count}, 失败 {fail_count}")
             else:
                 results["stock_profile"] = False
@@ -642,9 +703,10 @@ def _refresh_via_akshare(full: bool = False, only_steps: list = None) -> dict:
                     logger.warning("宏观指标 %s 获取失败: %s", indicator_name, e)
 
             if macro_data:
-                db.upsert_macro_indices(macro_data)
-                results["macro_indices"] = True
+                written = db.upsert_macro_indices(macro_data)
                 total_indicators = sum(len(v) for v in macro_data.values())
+                counts["macro_indices"] = int(written)
+                results["macro_indices"] = True
                 print(f"  ✅ macro_indices: {len(macro_data)} 个指标, {total_indicators} 条数据")
             else:
                 results["macro_indices"] = False
@@ -654,6 +716,66 @@ def _refresh_via_akshare(full: bool = False, only_steps: list = None) -> dict:
             print(f"  ❌ macro_indices: {e}")
 
     return results
+
+
+# ============================================================================
+# 调度器（cron 为主；无 cron 的开发/训练机用内置循环 --schedule）
+# ============================================================================
+
+_MARKET_OPEN = (9, 0)
+_MARKET_CLOSE_SLOT = (15, 30)
+
+
+def _parse_hhmm(value) -> tuple:
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        return int(value[0]), int(value[1])
+    hh, mm = str(value).split(":")
+    return int(hh), int(mm)
+
+
+def next_slot(now: datetime, *, quick_minutes: int = 30, full_at="16:00", weekdays_only: bool = True):
+    """计算下一次刷新时点（纯函数）。工作日 09:00–15:30 每 quick_minutes 一次快速刷新，
+    full_at（默认 16:00）一次完整刷新；周末顺延到下一工作日。返回 ``(next_dt, full)``。"""
+    if quick_minutes <= 0:
+        raise ValueError("quick_minutes 必须 > 0")
+    full_h, full_m = _parse_hhmm(full_at)
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    for _ in range(9):  # 最多跨一个周末
+        if (not weekdays_only) or day.weekday() < 5:
+            slots = []
+            t = day.replace(hour=_MARKET_OPEN[0], minute=_MARKET_OPEN[1])
+            close_dt = day.replace(hour=_MARKET_CLOSE_SLOT[0], minute=_MARKET_CLOSE_SLOT[1])
+            while t <= close_dt:
+                slots.append((t, False))
+                t += timedelta(minutes=quick_minutes)
+            slots.append((day.replace(hour=full_h, minute=full_m), True))
+            for slot_dt, is_full in sorted(slots, key=lambda x: x[0]):
+                if slot_dt > now:
+                    return slot_dt, is_full
+        day += timedelta(days=1)
+    fallback = (now + timedelta(days=1)).replace(hour=_MARKET_OPEN[0], minute=_MARKET_OPEN[1], second=0, microsecond=0)
+    return fallback, False
+
+
+def run_scheduler(*, max_runs: int = None, quick_minutes: int = 30, full_at="16:00",
+                  weekdays_only: bool = True, now_fn=None, sleep_fn=None, run_fn=None) -> int:
+    """内置调度循环：等到 next_slot 时点调用 refresh_all(full)；max_runs=None 表示常驻。
+    可注入 now_fn / sleep_fn / run_fn 以便单测。返回实际运行次数。"""
+    now_fn = now_fn or datetime.now
+    sleep_fn = sleep_fn or time.sleep
+    run_fn = run_fn or (lambda full: refresh_all(full=full))
+    runs = 0
+    while max_runs is None or runs < max_runs:
+        now = now_fn()
+        nxt, full = next_slot(now, quick_minutes=quick_minutes, full_at=full_at, weekdays_only=weekdays_only)
+        wait = max(0.0, (nxt - now).total_seconds())
+        print(f"[schedule] 下次运行 {nxt.strftime('%Y-%m-%d %H:%M')} ({'full' if full else 'quick'})，等待 {wait:.0f}s")
+        if wait > 0:
+            sleep_fn(wait)
+        ok = run_fn(full)
+        runs += 1
+        print(f"[schedule] 第 {runs} 次运行完成: full={full} ok={ok}")
+    return runs
 
 
 # ============================================================================
@@ -668,6 +790,8 @@ def main():
 示例:
   python refresh_data.py           # 快速模式 (~30s)
   python refresh_data.py --full    # 完整模式 (~5min)
+  python refresh_data.py --schedule            # 内置调度（无 cron 的开发/训练机）
+  python refresh_data.py --schedule --max-runs 1
   python refresh_data.py --qveris-history              # QVeris 同步 Top100 历史
   python refresh_data.py --qveris-history --codes 600519,300750 --days 730
         """,
@@ -676,6 +800,29 @@ def main():
         "--full",
         action="store_true",
         help="完整模式: 同时刷新 Top100 个股历史行情 (~5min)",
+    )
+    parser.add_argument(
+        "--schedule",
+        action="store_true",
+        help="内置调度循环（无 cron 时用）：工作日 09:00-15:30 每 --quick-minutes 快速刷新，--full-at 完整刷新",
+    )
+    parser.add_argument(
+        "--quick-minutes",
+        type=int,
+        default=30,
+        help="配合 --schedule: 盘中快速刷新间隔（分钟，默认 30）",
+    )
+    parser.add_argument(
+        "--full-at",
+        type=str,
+        default="16:00",
+        help="配合 --schedule: 每日完整刷新时点 HH:MM（默认 16:00）",
+    )
+    parser.add_argument(
+        "--max-runs",
+        type=int,
+        default=None,
+        help="配合 --schedule: 最多运行次数（默认无限常驻）",
     )
     parser.add_argument(
         "--qveris-history",
@@ -699,6 +846,10 @@ def main():
     _setup_logging()
 
     try:
+        if args.schedule:
+            run_scheduler(max_runs=args.max_runs, quick_minutes=args.quick_minutes, full_at=args.full_at)
+            sys.exit(0)
+
         if args.qveris_history:
             from features.qveris_source import is_configured, sync_historical_to_sqlite
 
