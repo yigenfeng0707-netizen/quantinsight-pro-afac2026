@@ -146,6 +146,13 @@ gh run list --workflow=studio-pg-switch.yml --limit 3
 3. 验收：`curl -A "Mozilla/5.0" https://gsym236998-quantinsight-pro.ms.show/_stcore/health` → `200 ok`；首页 200；容器日志无 `[pg]` 行；`/mnt/workspace/qi/snap/pg/qi.dump` 保留（PG 快照不删，便于再次 `enable` 直接还原）。
 4. 再次启用：`gh workflow run studio-pg-switch.yml -f action=enable` → 日志应出现 `还原 PG 快照 … 快照还原核对通过 … start done backend=postgres restored=True`（证明快照跨重建持久）。
 
+**实测（2027-01-02，main `3a3de53`，`studio-pg-switch.yml` 三次 dispatch）**
+- 对照（合并后自动部署 run `53263148695`，新 entrypoint + 旧 env）：探针 v7 `flags` 仅 `QI_PERSIST/QI_SNAP_INTERVAL/QI_FIN_BOOTSTRAP`、无 `QI_DB_BACKEND`，无 `[pg]` 行 → SQLite 路径零变化。
+- `enable` run `53263719318`：4 个 `QI_PG_*_PW` 新建（len=32，value hidden）→ `QI_DB_BACKEND: <unset> -> postgres` → Building→Deploying×3→Running（约 2 分钟，镜像层缓存）→ 新 pod `…4c0c-85cf48545-kmw7f`：`[pg] initdb` → `create database qi` → `应用 01_schema.sql` → `未发现 PG 快照 → 走首次迁移` → `首次迁移完成：{'stock_history': 194145, 'financials': 4680, 'users': 18, 'predictions_log': 799}` → `start done backend=postgres restored=False` → `snapshot reason=startup bytes=5095743 sha256=a880165d4e6a`；health 200 ok、首页 200；探针 `flags.QI_DB_BACKEND=postgres`，`secrets_present.QI_PG_DSN/QI_PG_RO_DSN/QI_PG_ADMIN_PW/QI_APP_PW/QI_ETL_PW/QI_RO_PW` 全为 `true`。（线上 `users=18`，本地 SQLite 快照为 9；以线上 `users.db` 为准。）
+- `disable` 回滚 run `53264098150`（dispatch→验收通过 **2 分 49 秒**，远小于 30 分钟目标）：`QI_DB_BACKEND: postgres -> sqlite` → 新 pod `…dd9e-55687b9675-24l9f` 只走 `[1/3]` prepare_db（users/audit restored），无 `[pg]` 行；探针 `flags.QI_DB_BACKEND=sqlite`、`QI_PG_DSN/QI_PG_RO_DSN=false`（`QI_PG_*_PW` 仍为 `true`：Studio Secrets 始终注入容器 env，只是 entrypoint 不导出 DSN、不启动 PG）；health 200、首页 200。
+- 再次 `enable` run `53264435293`：4 个密钥 `keep existing secret (never overwritten)`；新 pod `…a11a-547498cf46-b7h8n`：`[pg] initdb` → `还原 PG 快照（qi.dump 5095743 bytes, reason=periodic）` → `快照还原核对通过：{'stock_history': 194145, 'financials': 4680, 'users': 18, 'predictions_log': 799}` → `start done backend=postgres restored=True` —— PG 快照跨重建（且跨一次 SQLite 回滚）在 `/mnt/workspace/qi/snap/pg/` 持久并可自动还原；health 200、首页 200。
+- 线上现状：`QI_DB_BACKEND=postgres`（容器内 PG 17），`/mnt/workspace/qi/snap/pg/qi.dump` + manifest 随 60s 周期/脏写更新；回滚随时可 `action=disable`。实证：`OPC参赛方案/QI-DL-053_线上切换与回滚演练_实证_2027-01-02.json`。
+
 **边界**：单容器双进程（PG + Streamlit），pod 重建时同时重启 PG，RPO ≈ 最多 1 个周期（默认 60s 周期 + 5s 脏写检测 + SIGTERM 末次快照）；PGDATA 只在容器本地盘，`/mnt/workspace` 只放单文件 dump + manifest；`QI_AUDIT_SINK` 仍为默认 `sqlite`（审计落 `audit.db`，随 SQLite 快照持久），需要审计入库时再切 `pg`；容器内 PG 仅回环监听、无 TLS，连接不跨 pod；`deploy-modelscope.yml` 的变量同步只管理 `QI_PERSIST/QI_SNAP_*`，不会覆盖 `QI_DB_BACKEND`。
 
 ## 备注
