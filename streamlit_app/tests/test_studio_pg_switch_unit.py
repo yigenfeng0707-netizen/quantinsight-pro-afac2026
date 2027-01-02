@@ -67,7 +67,13 @@ def test_switch_workflow_contract_static():
     assert "/_stcore/health" in wf and "Mozilla/5.0" in wf
     assert "start done backend=postgres" in wf
     assert "首次迁移完成" in wf and "快照还原核对通过" in wf
-    assert "rfind(\"[entrypoint] host=\")" in wf
+    assert 'rfind("[entrypoint] host=")' in wf
+    # 容器日志行带平台前缀（"[2027-01-02 14:52:13] [/bin/sh]: [pg] …"），必须正则匹配而非行首 startswith
+    # （2027-01-02 合并后对照运行实测：startswith 过滤会漏掉 [pg]/[probe_env] 行 → 已改为正则并在此锁定）
+    assert 're.compile(r"\\[probe_env\\] (\\{.*\\})\\s*$")' in wf
+    assert 're.search(r"\\[(pg|entrypoint|prepare_db)\\]", ln)' in wf
+    assert 'ln.startswith("[pg]")' not in wf
+    assert 'ln.startswith("[probe_env] ' not in wf
     # status 只读：密钥配置/改变量/重建/验收步骤都不得在 status 下执行
     assert wf.count("if: inputs.action != 'status'") == 4
     assert "MS_TOKEN: ${{ secrets.MODELSCOPE_API_KEY }}" in wf
