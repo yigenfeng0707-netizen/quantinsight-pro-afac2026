@@ -247,6 +247,23 @@ python deploy/pg/06_table_cards.py --pg-admin-dsn "$QI_ADMIN_DSN" \
 - 血缘映射为静态人工维护（代码标识可追溯）；新表缺映射只 WARN 不 fail，`LINEAGE` 缺项由单测硬断言。
 - CI：`db-gates.yml` 的 pg-migration job 顺序为 **00→06**（06 断言 `RESULT: PASS — comment coverage 100%`）。
 
+## 口径卡编译校验（QI-DL-064，2027-01-02）
+
+`streamlit_app/semantic/metrics/` 新增**数据域 SQL 口径卡**（`sql_cards.py`，10 张）与编译校验层：
+
+- `sql_cards.py`：每张卡 `sql_template` 是对 qi_data 真表**完整、只读、单行**的 SQL（涨跌比/北向累计/两融余额/
+  主力净流入/平均 PE/单日最大成交额/最强板块等），带执行契约字段（`expected_columns/type/nonnull`）；
+- `compile_check.py`：结构校验（11 字段 + status/version 白名单 + 写语句黑名单）→ **PG `PREPARE` 真编译 +
+  `EXPLAIN EXECUTE` + 执行类型契约**（三方一致之卡↔活库环）→ sqlglot 静态解析兜底（无 PG 环境）；
+- `lint_metrics.py`：CLI 四层 lint（结构/编译/内部一致/三方一致抽检），`RESULT: PASS/FAIL — metric cards lint`；
+  语义层 10 张卡（cards.py）source_tables 为评测/回测产物（external），本轮仅结构+内部一致校验并 WARN 缺
+  sql_template（QI-DA-002b 范围），material↔runs_real 深度抽检待 QI-DA-011/012；
+- CI：`ci_run.sh` step 07（qi_app 只读真编译，断言 PASS 行）。
+
+```bash
+python semantic/metrics/lint_metrics.py --pg-dsn "$QI_PG_DSN"    # 退出码非 0 即门禁红
+```
+
 ## 备注
 - 改 `02_migrate.py` 的 `TABLES` 后须重跑 `python gen_verify.py` 再生成 `03_verify.sql`；`04_reconcile.py` 与 02 共用同一份转换/去重代码。
 - `05_guard_selfcheck.py` 须在 02 之后运行（用例读取迁移数据），依赖 numpy/pandas/sqlalchemy/psycopg_pool 模拟应用侧行为（G1–G5）。
@@ -256,7 +273,7 @@ python deploy/pg/06_table_cards.py --pg-admin-dsn "$QI_ADMIN_DSN" \
 
 ## CI（GitHub Actions）
 
-`.github/workflows/db-gates.yml`（名 `DB Gates`）在 `ubuntu-latest` 上用 `postgres:17-alpine` service container（库 `qi`、`127.0.0.1:5432`、`TZ`/`PGTZ=Asia/Shanghai`、`pg_isready` 健康检查）跑上面的命令序列 1→6：
+`.github/workflows/db-gates.yml`（名 `DB Gates`）在 `ubuntu-latest` 上用 `postgres:17-alpine` service container（库 `qi`、`127.0.0.1:5432`、`TZ`/`PGTZ=Asia/Shanghai`、`pg_isready` 健康检查）跑上面的命令序列 1→7：
 
 - **触发**：`deploy/pg/**`、`streamlit_app/data/qi_data.db`、`streamlit_app/data/users.db` 或该 workflow 文件变化的 push / PR（→ `main`），以及手动 `workflow_dispatch`；`timeout-minutes: 15`、`permissions: contents: read`，仓库守卫同 quality-gate。
 - **判定**：`04_reconcile.py` 必须输出 `RESULT: PASS — all tables bit-identical`、`05_guard_selfcheck.py` 必须输出 `RESULT: PASS — 45/45 cases passed`，且任一步非零退出即 job 失败（PR 检查红叉）。各步日志、`timings.tsv` 与 manifest 以 artifact `db-gates-logs` 上传（`if: always()`），汇总写入 step summary。口令为固定的一次性 CI 占位值（不是 secret）。

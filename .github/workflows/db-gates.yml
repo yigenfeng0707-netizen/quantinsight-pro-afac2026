@@ -1,6 +1,6 @@
 # 数据库门禁（QI-DL-031 后半项）：在 GitHub Actions 的 PostgreSQL 17 service container 上持续验证
-# deploy/pg 的 SQLite → PG 迁移工件（01 建库 → 02 迁移 → 03 PG 侧校验 → 04 逐行逐位对账 → 05 权限/护栏自检 → 06 表卡注释覆盖率守卫）。
-# 入口与本地完全相同：deploy/pg/ci_run.sh；任一步非零退出、或 04/05/06 缺少 "RESULT: PASS" 行 → 本 job 失败。
+# deploy/pg 的 SQLite → PG 迁移工件（01 建库 → 02 迁移 → 03 PG 侧校验 → 04 逐行逐位对账 → 05 权限/护栏自检 → 06 表卡注释覆盖率守卫 → 07 口径卡编译校验）。
+# 入口与本地完全相同：deploy/pg/ci_run.sh；任一步非零退出、或 04/05/06/07 缺少 "RESULT: PASS" 行 → 本 job 失败。
 # 触发：deploy/pg/**、streamlit_app/db/**（QI-DL-033/034 PG 仓库集成测试）、两个源库或本文件变化的 push / PR（main）；亦可手动触发。
 
 name: DB Gates
@@ -23,6 +23,7 @@ on:
       - 'streamlit_app/tests/test_pg_observe_unit.py'
       - 'streamlit_app/tests/test_refresh_frames_unit.py'
       - 'streamlit_app/tests/test_table_cards_unit.py'
+      - 'streamlit_app/tests/test_metric_cards_lint.py'
       - 'streamlit_app/scripts/pg_monitor.py'
       - 'streamlit_app/scripts/pg_shadow_diff.py'
       - 'streamlit_app/refresh_data.py'
@@ -50,6 +51,7 @@ on:
       - 'streamlit_app/tests/test_pg_observe_unit.py'
       - 'streamlit_app/tests/test_refresh_frames_unit.py'
       - 'streamlit_app/tests/test_table_cards_unit.py'
+      - 'streamlit_app/tests/test_metric_cards_lint.py'
       - 'streamlit_app/scripts/pg_monitor.py'
       - 'streamlit_app/scripts/pg_shadow_diff.py'
       - 'streamlit_app/refresh_data.py'

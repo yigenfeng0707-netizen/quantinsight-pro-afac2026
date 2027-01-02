@@ -9,7 +9,9 @@
 #   04 04_reconcile.py        SQLite↔PG 逐行逐位对账 → 断言行 "RESULT: PASS — all tables bit-identical"
 #   05 05_guard_selfcheck.py  权限 / 护栏自检 45 条 → 断言行 "RESULT: PASS — 45/45 cases passed"
 #   06 06_table_cards.py      表卡注释覆盖率守卫（QI-DL-063）→ 断言行 "RESULT: PASS — comment coverage 100%"
-# 任一步非零退出、或 04/05/06 的 RESULT 行不符 → 本脚本非零退出（CI 红叉）。每步耗时打印并写入 $LOG_DIR/timings.tsv。
+#   07 lint_metrics.py        口径卡编译校验（QI-DL-064）：数据域 SQL 卡对活库 PREPARE 真编译+执行+类型契约
+#                             → 断言行 "RESULT: PASS — metric cards lint"
+# 任一步非零退出、或 04/05/06/07 的 RESULT 行不符 → 本脚本非零退出（CI 红叉）。每步耗时打印并写入 $LOG_DIR/timings.tsv。
 # 01–05 工件零修改：平台差异（时区、编码、路径、端口）一律在本脚本 / workflow 的环境层处理。
 #
 # 环境变量（口令只走环境变量：不落盘、不打印）：
@@ -168,6 +170,12 @@ step_04() {
 step_05() { "$PY" "$PG_DIR/05_guard_selfcheck.py"; }
 # 6) 表卡注释覆盖率守卫（QI-DL-063）→ 期望 "RESULT: PASS — comment coverage 100%（qi_data …）"
 step_06() { "$PY" "$PG_DIR/06_table_cards.py" --pg-admin-dsn "$ADMIN_DSN" --check; }
+# 7) 口径卡编译校验（QI-DL-064）：数据域 SQL 卡以 qi_app 只读真编译（streamlit_app 语义层）
+step_07() {
+  ( cd "$REPO_ROOT/streamlit_app" && \
+    "$PY" semantic/metrics/lint_metrics.py \
+      --pg-dsn "postgresql://qi_app:${QI_APP_PW}@${QI_PG_HOST}:${QI_PG_PORT}/${PG_DB}" )
+}
 
 echo "DB Gates：container=${PG_CONTAINER:-<本机 psql>} host=$QI_PG_HOST port=$QI_PG_PORT db=$PG_DB"
 echo "  源库：$SRC_DIR    工件：$PG_DIR    日志：$LOG_DIR    PY=$PY"
@@ -181,6 +189,8 @@ run_step 05 "05_guard_selfcheck.py 权限 / 护栏自检 45 条" "$LOG_DIR/05_gu
 assert_line "$LOG_DIR/05_guard_selfcheck.log" "RESULT: PASS — 45/45 cases passed"
 run_step 06 "06_table_cards.py 表卡注释覆盖率守卫（QI-DL-063）" "$LOG_DIR/06_table_cards.log" step_06
 assert_line "$LOG_DIR/06_table_cards.log" "RESULT: PASS — comment coverage 100%"
+run_step 07 "lint_metrics.py 口径卡编译校验（QI-DL-064）" "$LOG_DIR/07_metric_lint.log" step_07
+assert_line "$LOG_DIR/07_metric_lint.log" "RESULT: PASS — metric cards lint"
 
 # ---------------------------------------------------------------- 汇总
 echo
@@ -189,4 +199,4 @@ while IFS=$'\t' read -r id st name dt; do
   if [[ "$id" == "step" ]]; then continue; fi
   printf '  %-4s %-4s %-46s %8s s\n' "$id" "$st" "$name" "$dt"
 done < "$TIMINGS"
-echo "DB GATES: PASS — 00→06 全部通过（PostgreSQL @ ${QI_PG_HOST}:${QI_PG_PORT}，源库 $SRC_DIR）"
+echo "DB GATES: PASS — 00→07 全部通过（PostgreSQL @ ${QI_PG_HOST}:${QI_PG_PORT}，源库 $SRC_DIR）"
