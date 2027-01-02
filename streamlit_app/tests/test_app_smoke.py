@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
 """AppTest 页面冒烟（QI-DL-018；Spec §6.4 "冒烟"：AppTest 18 页 × 后端，固定种子库，单页 ≤10s；sqlite 必跑）。
 
+QI-DL-043：同一套 19 页在 {sqlite, pg} 双后端上跑——``seed`` 模块夹具按后端参数化；pg 参数仅在注入
+``QI_TEST_PG_DSN``（db-gates.yml 的 PG 17 service container，先跑完 deploy/pg/ci_run.sh 迁移）时执行，
+否则整组 pg 用例 skip（unit-tests 作业无 PG service）。
+
 对 ``app.py`` 的非管理员 ``page_options`` 逐页：选中侧边栏单选 → ``run()`` → 断言 ``list(at.exception) == []``
 且本次渲染耗时 ≤ 10 s（耗时写进断言消息）。
 
@@ -27,6 +31,7 @@ from __future__ import annotations
 import ast
 import errno
 import ipaddress
+import os
 import re
 import shutil
 import sys
@@ -46,6 +51,8 @@ NAV_LABEL = "选择功能模块"
 PAGE_BUDGET_S = 10.0                                       # Spec §6.4：单页 ≤10s
 RUN_TIMEOUT_S = 60                                         # AppTest 单次 run 的硬超时
 SMOKE_USERNAME, SMOKE_PASSWORD = "smoke_user", "smoke-pass"
+# QI-DL-043：PG 后端冒烟（qi_app 角色；db-gates.yml 在迁移门禁之后注入）
+PG_DSN = os.environ.get("QI_TEST_PG_DSN", "").strip()
 
 # 非管理员可见的 19 页（含 '🛡️ 质量管控' 与 '👤 个人中心'；'⚙️ 管理后台' 仅 _is_admin 追加）。
 # 顺序与 app.py page_options 一致——test_smoke_page_list_matches_app_py 用 ast 保证同步。
@@ -179,16 +186,12 @@ def _reset_db_singletons() -> None:
     AUDIT.reset_audit_sink()
 
 
-@pytest.fixture(scope="session")
-def seed(tmp_path_factory) -> Iterator[SimpleNamespace]:
-    """session 级一次性：三库 tmp 副本 + 非管理员用户（trial_used=0）。不触碰 env 与单例（由 ``app`` 夹具逐测试处理），
-    仅在创建用户期间临时把审计库指到 tmp（``create_user`` 会发 ``auth.register`` 审计事件）。"""
-    import os
-
+def _seed_sqlite(tmp_path_factory) -> SimpleNamespace:
+    """SQLite 种子：三库 tmp 副本 + 非管理员用户（trial_used=0）。"""
     from auth.database import UserDB
     from db import audit as AUDIT
 
-    base = tmp_path_factory.mktemp("qi_smoke")
+    base = tmp_path_factory.mktemp("qi_smoke_sqlite")
     data_dir = base / "data"
     audit_dir = base / "audit"
     data_dir.mkdir()
@@ -211,7 +214,60 @@ def seed(tmp_path_factory) -> Iterator[SimpleNamespace]:
         else:
             os.environ["QI_AUDIT_DB"] = saved
     assert res.get("ok"), f"创建冒烟用户失败: {res}"
-    yield SimpleNamespace(qi_db=qi_db, users_db=users_db, audit_db=audit_db, user_id=res["user_id"])
+    return SimpleNamespace(backend="sqlite", qi_db=qi_db, users_db=users_db,
+                           audit_db=audit_db, user_id=res["user_id"])
+
+
+def _seed_pg(tmp_path_factory) -> SimpleNamespace:
+    """PG 种子（QI-DL-043）：在已迁移的 PG service container 上创建非管理员冒烟用户。
+
+    PG 由 db-gates.yml 的 ``deploy/pg/ci_run.sh`` 从同一份 ``qi_data.db`` / ``users.db`` 迁移而来，
+    因此页面读到的数据与 SQLite 冒烟同源。用户已存在（同一容器重复运行）时复用。
+    """
+    from auth.database import UserDB
+    from db import audit as AUDIT
+
+    base = tmp_path_factory.mktemp("qi_smoke_pg")
+    audit_dir = base / "audit"
+    audit_dir.mkdir()
+    audit_db = audit_dir / "audit.db"
+
+    saved = {k: os.environ.get(k) for k in ("QI_AUDIT_DB", "QI_DB_BACKEND", "QI_PG_DSN")}
+    os.environ["QI_AUDIT_DB"] = str(audit_db)
+    os.environ["QI_DB_BACKEND"] = "postgres"
+    os.environ["QI_PG_DSN"] = PG_DSN
+    AUDIT.reset_audit_sink()
+    try:
+        udb = UserDB(backend="postgres")
+        existing = udb.get_user_by_username(SMOKE_USERNAME)
+        if existing:
+            user_id = existing["id"]
+        else:
+            res = udb.create_user(SMOKE_USERNAME, SMOKE_PASSWORD)
+            assert res.get("ok"), f"PG 创建冒烟用户失败: {res}"
+            user_id = res["user_id"]
+    finally:
+        _reset_db_singletons()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return SimpleNamespace(backend="pg", qi_db=None, users_db=None,
+                           audit_db=audit_db, user_id=user_id)
+
+
+@pytest.fixture(scope="module", params=[
+    "sqlite",
+    pytest.param("pg", marks=pytest.mark.skipif(
+        not PG_DSN, reason="QI_TEST_PG_DSN 未设置（需 PG service container）")),
+])
+def seed(request, tmp_path_factory) -> Iterator[SimpleNamespace]:
+    """模块级一次性种子，按后端参数化：sqlite 恒跑；pg 仅在注入 QI_TEST_PG_DSN 时跑（QI-DL-043）。"""
+    if request.param == "pg":
+        yield _seed_pg(tmp_path_factory)
+    else:
+        yield _seed_sqlite(tmp_path_factory)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -326,8 +382,16 @@ def _redirect_runtime_dirs(monkeypatch, base: Path) -> None:
 @pytest.fixture
 def app(seed, tmp_path, monkeypatch) -> Iterator[AppTest]:
     """已登录（非管理员）的 AppTest，首页已渲染一次；测试内再选页 → run()。"""
-    monkeypatch.setenv("QI_DATA_DB", str(seed.qi_db))
-    monkeypatch.setenv("QI_USERS_DB", str(seed.users_db))
+    if seed.backend == "pg":
+        monkeypatch.setenv("QI_DB_BACKEND", "postgres")
+        monkeypatch.setenv("QI_PG_DSN", PG_DSN)
+        monkeypatch.delenv("QI_DATA_DB", raising=False)
+        monkeypatch.delenv("QI_USERS_DB", raising=False)
+    else:
+        monkeypatch.delenv("QI_DB_BACKEND", raising=False)
+        monkeypatch.delenv("QI_PG_DSN", raising=False)
+        monkeypatch.setenv("QI_DATA_DB", str(seed.qi_db))
+        monkeypatch.setenv("QI_USERS_DB", str(seed.users_db))
     monkeypatch.setenv("QI_AUDIT_DB", str(seed.audit_db))
     monkeypatch.setenv("QI_PERSIST", "none")
     monkeypatch.setenv("QI_PROBE_NO_NET", "1")
@@ -342,7 +406,8 @@ def app(seed, tmp_path, monkeypatch) -> Iterator[AppTest]:
     try:
         at = AppTest.from_file(APP_DIR / "app.py", default_timeout=RUN_TIMEOUT_S)
         # 走真实登录逻辑写入 auth/ 的五个 session_state 键（login_history / 审计均落 tmp 副本）
-        res = SessionManager(UserDB(db_path=str(seed.users_db))).login(
+        user_db = UserDB(backend="postgres") if seed.backend == "pg" else UserDB(db_path=str(seed.users_db))
+        res = SessionManager(user_db).login(
             at.session_state, SMOKE_USERNAME, SMOKE_PASSWORD)
         assert res["ok"], f"冒烟登录失败: {res}"
         assert at.session_state["auth_is_admin"] is False

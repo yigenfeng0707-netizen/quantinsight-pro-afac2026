@@ -189,7 +189,7 @@ def main() -> int:
     ap.add_argument("--repo", default=DEFAULT_REPO)
     ap.add_argument("--required", default=DEFAULT_REQUIRED, help="逗号分隔，必须出现的 check 名")
     ap.add_argument("--timeout-min", type=float, default=45, help="等 check 全部完成的上限")
-    ap.add_argument("--deploy-timeout-min", type=float, default=25, help="盯重建的上限")
+    ap.add_argument("--deploy-timeout-min", type=float, default=35, help="盯重建的上限")
     ap.add_argument("--dry-run", action="store_true", help="只评估、不合并")
     ap.add_argument("--watch-deploy", action="store_true", help="合并后盯 main 上的重建")
     a = ap.parse_args()

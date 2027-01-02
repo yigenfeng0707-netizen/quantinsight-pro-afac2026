@@ -17,6 +17,8 @@ on:
       - 'streamlit_app/tests/test_pg_audit_integration.py'
       - 'streamlit_app/tests/test_pg_users_integration.py'
       - 'streamlit_app/tests/test_pg_grounding_integration.py'
+      - 'streamlit_app/tests/test_pg_concurrency_integration.py'
+      - 'streamlit_app/tests/test_app_smoke.py'
       - 'streamlit_app/data/qi_data.db'
       - 'streamlit_app/data/users.db'
       - '.github/workflows/db-gates.yml'
@@ -31,6 +33,8 @@ on:
       - 'streamlit_app/tests/test_pg_audit_integration.py'
       - 'streamlit_app/tests/test_pg_users_integration.py'
       - 'streamlit_app/tests/test_pg_grounding_integration.py'
+      - 'streamlit_app/tests/test_pg_concurrency_integration.py'
+      - 'streamlit_app/tests/test_app_smoke.py'
       - 'streamlit_app/data/qi_data.db'
       - 'streamlit_app/data/users.db'
       - '.github/workflows/db-gates.yml'
@@ -44,7 +48,7 @@ jobs:
     # 仓库守卫：仅源仓库执行（fork 的 PR 触发时跑各自副本，互不干扰）
     if: github.repository == 'yigenfeng0707-netizen/quantinsight-pro-afac2026'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
 
     services:
       postgres:
@@ -115,6 +119,29 @@ jobs:
             tests/test_pg_pool_integration.py tests/test_pg_audit_integration.py \
             tests/test_pg_users_integration.py tests/test_pg_grounding_integration.py \
             -q -p no:cacheprovider --tb=short
+
+      # QI-DL-043：19 页 AppTest 在 PG 后端上重跑（sqlite 已在 unit-tests 作业跑过；这里 -k pg 只跑 pg 参数）
+      # 须排在集成测试之后：页面渲染会写 auth.login_history / usage_log / quality_log 等，
+      # 而 test_pg_shadow_integration.py 需要迁移后原始快照状态（0 值差）。
+      - name: Run QI-DL-043 AppTest smoke on PostgreSQL backend (19 pages)
+        working-directory: streamlit_app
+        env:
+          QI_TEST_PG_DSN: postgresql://qi_app:${{ env.QI_APP_PW }}@127.0.0.1:5432/qi
+          TZ: Asia/Shanghai
+          PYTHONIOENCODING: utf-8
+        run: |
+          python -m pytest tests/test_app_smoke.py -q -p no:cacheprovider --tb=short -k pg
+
+      # QI-DL-043：50 并发会话连接压测（共享进程级 QIDataDB + UserDB → 同一 rw QueuePool）
+      - name: Run QI-DL-043 50 concurrent sessions stress (PG)
+        working-directory: streamlit_app
+        env:
+          QI_TEST_PG_DSN: postgresql://qi_app:${{ env.QI_APP_PW }}@127.0.0.1:5432/qi
+          QI_TEST_PG_ADMIN_DSN: postgresql://postgres:${{ env.QI_PG_ADMIN_PW }}@127.0.0.1:5432/qi
+          TZ: Asia/Shanghai
+          PYTHONIOENCODING: utf-8
+        run: |
+          python -m pytest tests/test_pg_concurrency_integration.py -q -p no:cacheprovider --tb=short
 
       - name: Upload logs
         if: always()
