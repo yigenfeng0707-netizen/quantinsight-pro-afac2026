@@ -20,6 +20,9 @@ on:
       - 'streamlit_app/tests/test_pg_concurrency_integration.py'
       - 'streamlit_app/tests/test_pg_sql_runner_integration.py'
       - 'streamlit_app/tests/test_pg_export_users_unit.py'
+      - 'streamlit_app/tests/test_pg_observe_unit.py'
+      - 'streamlit_app/scripts/pg_monitor.py'
+      - 'streamlit_app/scripts/pg_shadow_diff.py'
       - 'streamlit_app/data_agent/**'
       - 'streamlit_app/tests/test_app_smoke.py'
       - 'streamlit_app/data/qi_data.db'
@@ -39,6 +42,9 @@ on:
       - 'streamlit_app/tests/test_pg_concurrency_integration.py'
       - 'streamlit_app/tests/test_pg_sql_runner_integration.py'
       - 'streamlit_app/tests/test_pg_export_users_unit.py'
+      - 'streamlit_app/tests/test_pg_observe_unit.py'
+      - 'streamlit_app/scripts/pg_monitor.py'
+      - 'streamlit_app/scripts/pg_shadow_diff.py'
       - 'streamlit_app/data_agent/**'
       - 'streamlit_app/tests/test_app_smoke.py'
       - 'streamlit_app/data/qi_data.db'
@@ -121,6 +127,7 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: |
           python -m pytest tests/test_pg_shadow_integration.py \
+            tests/test_pg_observe_unit.py \
             tests/test_pg_repository_integration.py tests/test_dialect_shim.py \
             tests/test_pg_pool_integration.py tests/test_pg_audit_integration.py \
             tests/test_pg_users_integration.py tests/test_pg_grounding_integration.py \

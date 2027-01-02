@@ -205,10 +205,13 @@ jobs:
           done
           echo "Timed out waiting for Running"; exit 1
 
-      # 验收：health（浏览器 UA，CDN 拦默认 curl UA）+ 首页 200 + 容器运行日志里的 [pg]/[entrypoint]/[probe_env] 行。
+      # 验收：health（浏览器 UA，CDN 拦默认 curl UA）+ 首页 200 + 容器运行日志里的
+      #       [pg]/[entrypoint]/[probe_env]/[shadow]/[mon] 行。
       # 日志按「最后一次 [entrypoint] host= 起的当前 boot 段」解析（避免历史日志累积误判）：
       #   enable  ：必须出现 "start done backend=postgres"，且出现「首次迁移完成」或「快照还原核对通过」；
-      #             有 [probe_env] 行时还要求 flags.QI_DB_BACKEND=postgres、secrets_present.QI_PG_DSN=true 且 4 个口令为 true
+      #             有 [probe_env] 行时还要求 flags.QI_DB_BACKEND=postgres、flags.QI_AUDIT_SINK=pg、
+      #             secrets_present.QI_PG_DSN=true 且 4 个口令为 true；
+      #             [shadow] 行报告 15 表双读结果（ok=false 仅告警）；[mon] 采样行必须出现且 RSS 峰值不超预算（否则判失败）
       #   disable ：当前 boot 段不得出现 "start done backend=postgres"，探针 flags 不得仍为 postgres/pg
       # 检查失败时打印 build 日志尾部便于定位。
       - name: Verify service health and container PG logs
@@ -260,9 +263,13 @@ jobs:
           boot = run[idx:] if idx >= 0 else run
           # 容器日志行带平台前缀（如 "[2027-01-02 14:52:13] [/bin/sh]: [pg] …"），因此用正则匹配而非行首 startswith
           probe_re = re.compile(r"\[probe_env\] (\{.*\})\s*$")
+          shadow_re = re.compile(r"\[shadow\] (\{.*\})\s*$")
+          mon_re = re.compile(r"\[mon\] (\{.*\})\s*$")
           probe = None
+          shadow = None
+          mons = []
           for ln in boot.splitlines():
-              if re.search(r"\[(pg|entrypoint|prepare_db)\]", ln) or "[probe_env]" in ln:
+              if re.search(r"\[(pg|entrypoint|prepare_db|shadow|mon)\]", ln) or "[probe_env]" in ln:
                   print(ln[:12000])
               m = probe_re.search(ln)
               if m and '"probe_version"' in ln:
@@ -270,6 +277,18 @@ jobs:
                       probe = json.loads(m.group(1))
                   except Exception:
                       probe = None
+              m = shadow_re.search(ln)
+              if m:
+                  try:
+                      shadow = json.loads(m.group(1))
+                  except Exception:
+                      shadow = None
+              m = mon_re.search(ln)
+              if m:
+                  try:
+                      mons.append(json.loads(m.group(1)))
+                  except Exception:
+                      pass
           action = os.environ.get("ACTION", "")
           problems = []
           if action == "enable":
@@ -289,6 +308,20 @@ jobs:
                   for k in ("QI_PG_DSN", "QI_PG_RO_DSN", "QI_PG_ADMIN_PW", "QI_APP_PW", "QI_ETL_PW", "QI_RO_PW"):
                       if pres.get(k) is not True:
                           problems.append(f"probe secrets_present.{k}={pres.get(k)!r} != True")
+              # 线上影子比对（QI-DL-052）：[shadow] 行应报告 15 表双读结果；ok=false 只告警（PG 为系统记录，
+              # 与本地 SQLite 副本出现差异可能是 PG 期间写入所致），不阻断切换
+              if shadow is None:
+                  print("::warning::[shadow] line not found in current boot")
+              elif not shadow.get("ok"):
+                  print(f"::warning::[shadow] ok=false diffs={shadow.get('diffs')} rows={shadow.get('rows')}")
+              # 运行监控（DoD 7）：[mon] 采样行必须出现，且容器 RSS 峰值不得超过预算
+              samples = [s for s in mons if not s.get("final")]
+              if not samples:
+                  print("::warning::[mon] sample not found in current boot (monitor not started?)")
+              else:
+                  rss0 = samples[0].get("rss", {})
+                  if rss0.get("within_budget") is False:
+                      problems.append(f"[mon] container rss peak {rss0.get('container_peak_kb')} kB exceeds budget {rss0.get('budget_mb')} MB")
           elif action == "disable":
               if "start done backend=postgres" in boot:
                   problems.append("unexpected '[pg] start done backend=postgres' in current boot after disable")

@@ -39,6 +39,7 @@ fi
 #   （启动优先还原快照，否则 01_schema + 02_migrate 从本地 SQLite 首次迁移；停服前末次快照）。
 PG_MODE=0
 PGWATCH_PID=""
+MON_PID=""
 if [ "${QI_DB_BACKEND:-sqlite}" = "postgres" ]; then
   PG_MODE=1
   echo "[entrypoint] [1.5/3] PostgreSQL 内置实例准备（QI_DB_BACKEND=postgres）"
@@ -58,6 +59,9 @@ if [ "${QI_DB_BACKEND:-sqlite}" = "postgres" ]; then
     echo "[entrypoint] FATAL: PostgreSQL 启动/快照还原/首次迁移失败（详见上方 [pg] 日志）。" >&2
     exit 1
   fi
+  # 线上影子比对（QI-DL-052 / DoD 6）：PG 启动/还原完成、Streamlit 启动前的静止状态，
+  # 与本地 SQLite 副本逐表双读 15 表（db.shadow 同口径），输出 [shadow] 单行 JSON；只读、不阻断启动。
+  "$PY" scripts/pg_shadow_diff.py || echo "[entrypoint] 影子比对未通过（见 [shadow] 日志；不阻断启动）"
   "$PY" scripts/pg_bootstrap.py --watch &
   PGWATCH_PID=$!
 fi
@@ -68,6 +72,12 @@ timeout 30 "$PY" scripts/probe_env.py || echo "[entrypoint] probe_env 未正常�
 echo "[entrypoint] [3/3] 启动 Streamlit（端口 7860；本进程监督 SIGTERM 末次快照）"
 streamlit run app.py --server.port=7860 --server.address=0.0.0.0 --server.headless=true &
 APP_PID=$!
+if [ "$PG_MODE" = "1" ]; then
+  # 运行监控（DoD 7）：每 QI_MON_INTERVAL 秒（默认 60s）输出 [mon] 结构化日志（RSS/连接数/慢查询），
+  # fail-open；SIGTERM 时输出 final 峰值汇总后退出。
+  "$PY" scripts/pg_monitor.py --watch --app-pid "$APP_PID" &
+  MON_PID=$!
+fi
 
 _FINAL_DONE=0
 _on_stop_signal() {
@@ -77,6 +87,7 @@ _on_stop_signal() {
   fi
   _FINAL_DONE=1
   echo "[entrypoint] 收到 $_sig → 末次快照（reason=$_sig，预算 3s）"
+  if [ -n "$MON_PID" ]; then kill -TERM "$MON_PID" 2>/dev/null || true; fi
   if [ "$PG_MODE" = "1" ]; then
     if [ -n "$PGWATCH_PID" ]; then kill -TERM "$PGWATCH_PID" 2>/dev/null || true; fi
     "$PY" scripts/pg_bootstrap.py --snapshot --reason "$_sig" \
@@ -100,6 +111,7 @@ if [ "$_FINAL_DONE" = "1" ]; then
 fi
 if [ "$PG_MODE" = "1" ]; then
   # Streamlit 意外退出：先保一份快照再停 PG，避免未落盘写入丢失
+  if [ -n "$MON_PID" ]; then kill -TERM "$MON_PID" 2>/dev/null || true; fi
   if [ -n "$PGWATCH_PID" ]; then kill -TERM "$PGWATCH_PID" 2>/dev/null || true; fi
   "$PY" scripts/pg_bootstrap.py --snapshot --reason app_exit || true
   "$PY" scripts/pg_bootstrap.py --stop || true

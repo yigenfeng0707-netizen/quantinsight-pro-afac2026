@@ -154,7 +154,29 @@ gh run list --workflow=studio-pg-switch.yml --limit 3
 - 再次 `enable` run `53264435293`：4 个密钥 `keep existing secret (never overwritten)`；新 pod `…a11a-547498cf46-b7h8n`：`[pg] initdb` → `还原 PG 快照（qi.dump 5095743 bytes, reason=periodic）` → `快照还原核对通过：{'stock_history': 194145, 'financials': 4680, 'users': 18, 'predictions_log': 799}` → `start done backend=postgres restored=True` —— PG 快照跨重建（且跨一次 SQLite 回滚）在 `/mnt/workspace/qi/snap/pg/` 持久并可自动还原；health 200、首页 200。
 - 线上现状：`QI_DB_BACKEND=postgres`（容器内 PG 17），`/mnt/workspace/qi/snap/pg/qi.dump` + manifest 随 60s 周期/脏写更新；回滚随时可 `action=disable`。实证：`OPC参赛方案/QI-DL-053_线上切换与回滚演练_实证_2027-01-02.json`。
 
-**边界**：单容器双进程（PG + Streamlit），pod 重建时同时重启 PG，RPO ≈ 最多 1 个周期（默认 60s 周期 + 5s 脏写检测 + SIGTERM 末次快照）；PGDATA 只在容器本地盘，`/mnt/workspace` 只放单文件 dump + manifest；`QI_AUDIT_SINK` 仍为默认 `sqlite`（审计落 `audit.db`，随 SQLite 快照持久），需要审计入库时再切 `pg`；容器内 PG 仅回环监听、无 TLS，连接不跨 pod；`deploy-modelscope.yml` 的变量同步只管理 `QI_PERSIST/QI_SNAP_*`，不会覆盖 `QI_DB_BACKEND`。
+**边界**：单容器双进程（PG + Streamlit），pod 重建时同时重启 PG，RPO ≈ 最多 1 个周期（默认 60s 周期 + 5s 脏写检测 + SIGTERM 末次快照）；PGDATA 只在容器本地盘，`/mnt/workspace` 只放单文件 dump + manifest；`QI_AUDIT_SINK` 自 2027-01-02 起线上为 `pg`（PR #43 + run `53267270053`，审计事件落 PG `audit.event_log`；旧 `audit.db` 32 行仍随 SQLite 快照保留）；容器内 PG 仅回环监听、无 TLS，连接不跨 pod；`deploy-modelscope.yml` 的变量同步只管理 `QI_PERSIST/QI_SNAP_*`，不会覆盖 `QI_DB_BACKEND`/`QI_AUDIT_SINK`。
+
+## 线上运行监控与影子比对（DoD 7 / QI-DL-052，2027-01-02）
+
+两个脚本都在 `streamlit_app/scripts/`，只在 `QI_DB_BACKEND=postgres` 的 entrypoint 分支启动，默认 sqlite 路径零变化；输出均为单行 JSON 结构化日志（前缀 `[mon]` / `[shadow]`），随容器日志被平台采集（`logs/run`），不落库、不发外部请求。
+
+**`pg_monitor.py`（DoD 7：RSS 峰值 / 连接数 / 慢查询）** — entrypoint 在 streamlit 启动后后台拉起 `--watch --app-pid "$APP_PID"`，每 `QI_MON_INTERVAL`（默认 60s）输出一条：
+
+```json
+[mon] {"seq":1,"ts":"...Z","app_pid":399,"rss":{"app_kb":..,"pg_kb":..,"pg_procs":..,
+  "container_current_kb":..,"container_peak_kb":..,"mem_total_kb":..,"budget_mb":4096,"within_budget":true},
+  "pg":{"connections":{"total":..,"active":..,"idle":..,"idle_in_transaction":..,"by_state":{...}},
+        "max_connections":100,"slow_ms":1000,"slow_count":0,"slow":[]},"errors":[]}
+```
+
+- RSS：`/proc/<streamlit_pid>/status` VmRSS + 全部 postgres 进程 RSS 之和 + cgroup（v2 `memory.current/memory.peak`，回退 v1）峰值；预算 `QI_RSS_BUDGET_MB`（默认 4096 = 线上 16GB 容器的 25%），`within_budget = container_peak_kb <= budget_mb*1024`；
+- 连接数：`pg_stat_activity WHERE datname=当前库` 按 `state` 分组（total/active/idle/idle in transaction）；`max_connections` 来自 `SHOW max_connections`；
+- 慢查询：`state='active' AND clock_timestamp()-query_start > QI_SLOW_MS`（默认 1000ms）计数 + Top5（pid/state/dur_ms/query 截断 120 字符、空白折叠）；
+- 信号：`SIGTERM/SIGINT` 时发 `{"final":true,"samples":N,"peaks":{...},"within_budget":..,"uptime_s":..}` 后退出；任何采集失败只进 `errors`（fail-open），绝不阻断应用。
+
+**`pg_shadow_diff.py`（QI-DL-052 / DoD 6：双读 diff）** — entrypoint 在 `pg_bootstrap.py --start` 之后、streamlit 启动之前跑一次（PG 为静止状态）：用 QI-DL-038 `db.shadow.ShadowReadRepository` + `db.shim.apply_frame_shim` 对 `qi_data` 15 表做 SQLite 副本 vs PG 全量双读（行数/列序/dtype/行多重集/规范化哈希，浮点容差 1e-9；`predictions_log` 按 D4 `MIN(id)` 去重口径对齐），输出 `[shadow] {"ok":true,"tables":15,"diffs":0,"rows":{...},"elapsed_ms":..}`，`ok=false` 退出码 1 但不阻断启动。
+
+**开关工作流验收**：`studio-pg-switch.yml` 的 Verify 步把 `[shadow]`/`[mon]` 行一并打印；`[mon]` 采样缺失只告警、`within_budget=false` 判失败；`[shadow] ok=false` 只告警（PG 为系统记录，与本地 SQLite 副本出现差异可能是 PG 期间写入所致）。单测：`tests/test_pg_observe_unit.py`（合成输入 + CLI + 真实 PG 集成，入 `db-gates.yml`）。
 
 ## 回滚回灌：pg_export_users.py（QI-DL-053 遗留，2027-01-02）
 

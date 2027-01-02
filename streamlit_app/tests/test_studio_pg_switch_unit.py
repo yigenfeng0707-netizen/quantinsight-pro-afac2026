@@ -74,12 +74,35 @@ def test_switch_workflow_contract_static():
     # 容器日志行带平台前缀（"[2027-01-02 14:52:13] [/bin/sh]: [pg] …"），必须正则匹配而非行首 startswith
     # （2027-01-02 合并后对照运行实测：startswith 过滤会漏掉 [pg]/[probe_env] 行 → 已改为正则并在此锁定）
     assert 're.compile(r"\\[probe_env\\] (\\{.*\\})\\s*$")' in wf
-    assert 're.search(r"\\[(pg|entrypoint|prepare_db)\\]", ln)' in wf
+    assert 're.compile(r"\\[shadow\\] (\\{.*\\})\\s*$")' in wf
+    assert 're.compile(r"\\[mon\\] (\\{.*\\})\\s*$")' in wf
+    assert 're.search(r"\\[(pg|entrypoint|prepare_db|shadow|mon)\\]", ln)' in wf
     assert 'ln.startswith("[pg]")' not in wf
     assert 'ln.startswith("[probe_env] ' not in wf
+    # 线上影子比对（QI-DL-052）只告警不阻断；运行监控（DoD 7）RSS 超预算判失败
+    assert '[shadow] ok=false' in wf
+    assert '[mon] container rss peak' in wf and 'exceeds budget' in wf
+    assert '[mon] sample not found' in wf
+    assert 'rss0.get("within_budget") is False' in wf
     # status 只读：密钥配置/改变量/重建/验收步骤都不得在 status 下执行
     assert wf.count("if: inputs.action != 'status'") == 4
     assert "MS_TOKEN: ${{ secrets.MODELSCOPE_API_KEY }}" in wf
+
+
+def test_entrypoint_runs_shadow_diff_and_monitor_only_in_pg_gate():
+    """QI-DL-052 / DoD 7：entrypoint 在 PG 分支启动影子比对与 [mon] 监控，SQLite 默认路径零变化。"""
+    text = _text(ENTRYPOINT)
+    gate = text.split('if [ "${QI_DB_BACKEND:-sqlite}" = "postgres" ]; then', 1)[1].split("\nfi\n", 1)[0]
+    # 影子比对：PG 启动/还原之后、pg_bootstrap --watch 之前（静止状态）；整个脚本仅此一处
+    assert "scripts/pg_shadow_diff.py" in gate
+    assert gate.index("scripts/pg_bootstrap.py --start") < gate.index("scripts/pg_shadow_diff.py") < gate.index("scripts/pg_bootstrap.py --watch")
+    assert text.count("scripts/pg_shadow_diff.py") == 1
+    # 监控：streamlit 启动后（拿到 APP_PID）在 PG 模式后台启动；仅一处启动、两处终止（信号/意外退出）
+    assert text.count("scripts/pg_monitor.py --watch --app-pid \"$APP_PID\"") == 1
+    assert text.index("streamlit run app.py") < text.index("scripts/pg_monitor.py --watch")
+    assert 'MON_PID=""' in text and text.count('kill -TERM "$MON_PID"') == 2
+    # 监控与影子比对都不得出现在默认 sqlite 路径（PG_MODE=0 时）
+    assert text.count('if [ "$PG_MODE" = "1" ]; then') >= 4
 
 
 def test_probe_reports_pg_secret_presence_bool_only():
