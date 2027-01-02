@@ -526,6 +526,19 @@ class QIDataDB:
         """读取个股历史行情（门面 → ``MarketDataRepository``）；DataFrame 或 None"""
         return self._market.get_stock_history(code, days)
 
+    @property
+    def is_pg(self) -> bool:
+        """当前后端是否 PostgreSQL（QI-DL-061 特征层按后端路由读路径）。"""
+        return self._settings.backend == BACKEND_POSTGRES
+
+    def scan_history(self) -> Optional[pd.DataFrame]:
+        """全表历史 K 线（ORDER BY code, date，跨后端含 shim；QI-DL-061 特征层读路径；空 → None）"""
+        return self._market.scan_history()
+
+    def scan_financials(self) -> Optional[pd.DataFrame]:
+        """全表财务指标建模列（跨后端含 shim；QI-DL-061 特征层读路径；空 → None）"""
+        return self._fundamentals.scan_financials()
+
     def get_history_stats(self) -> dict:
         """历史 K 线库统计（门面 → ``MarketDataRepository``）"""
         return self._market.get_history_stats()

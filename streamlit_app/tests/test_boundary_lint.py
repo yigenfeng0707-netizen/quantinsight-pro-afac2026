@@ -42,7 +42,6 @@ BASELINE = {
     "features/parquet_cache.py": {"sqlite3": 10, "read_sql": 3},
     "features/persistence.py": {"sqlite3": 8},
     "features/sqlite_data_layer.py": {"sqlite3": 6, "_get_conn": 1},
-    "ml/features.py": {"read_sql": 1},
     # 10 → 13（QI-DL-010 探针 v3 的 E4/E5）：测的正是 persistence.py 的裸 backup()（源只读 + 目标两个连接）
     # 与 integrity_check（一个连接）在持久卷上的耗时；探针须零应用 import、不加 PRAGMA，故不能改走 db/
     "scripts/probe_env.py": {"sqlite3": 13},
@@ -130,7 +129,8 @@ def test_g8_baseline_is_not_stale():
 def test_g8_boundary_covers_whole_app_tree():
     """扫描范围自检：app.py、db/ 之外的全部业务目录都在扫描范围内（防止 rglob/排除规则误伤）。"""
     seen = {rel for rel, _ in _iter_py()}
-    for must in ("app.py", "auth/database.py", LAYER, "ml/features.py", "scripts/probe_env.py"):
+    for must in ("app.py", "auth/database.py", LAYER, "ml/features.py",
+                 "ml/feature_store.py", "scripts/probe_env.py"):
         assert must in seen, must
     assert not any(rel.startswith(("db/", "tests/", ".venv/")) for rel in seen)
 
