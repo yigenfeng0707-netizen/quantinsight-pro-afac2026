@@ -93,10 +93,12 @@ def test_entrypoint_runs_shadow_diff_and_monitor_only_in_pg_gate():
     """QI-DL-052 / DoD 7：entrypoint 在 PG 分支启动影子比对与 [mon] 监控，SQLite 默认路径零变化。"""
     text = _text(ENTRYPOINT)
     gate = text.split('if [ "${QI_DB_BACKEND:-sqlite}" = "postgres" ]; then', 1)[1].split("\nfi\n", 1)[0]
-    # 影子比对：PG 启动/还原之后、pg_bootstrap --watch 之前（静止状态）；整个脚本仅此一处
+    # 影子比对：PG 启动/还原之后、pg_bootstrap --watch 之前（静止状态）；整个脚本仅此一处；后台执行不阻塞启动
     assert "scripts/pg_shadow_diff.py" in gate
     assert gate.index("scripts/pg_bootstrap.py --start") < gate.index("scripts/pg_shadow_diff.py") < gate.index("scripts/pg_bootstrap.py --watch")
     assert text.count("scripts/pg_shadow_diff.py") == 1
+    assert '( "$PY" scripts/pg_shadow_diff.py' in gate
+    assert [ln for ln in gate.splitlines() if "scripts/pg_shadow_diff.py" in ln][0].rstrip().endswith(") &")
     # 监控：streamlit 启动后（拿到 APP_PID）在 PG 模式后台启动；仅一处启动、两处终止（信号/意外退出）
     assert text.count("scripts/pg_monitor.py --watch --app-pid \"$APP_PID\"") == 1
     assert text.index("streamlit run app.py") < text.index("scripts/pg_monitor.py --watch")
