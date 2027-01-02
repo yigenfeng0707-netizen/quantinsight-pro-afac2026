@@ -1,0 +1,1897 @@
+{
+  "meta": {
+    "generator_version": 1,
+    "generated_at": "2027-01-02T12:41:40Z",
+    "pg_version": "PostgreSQL 17.12 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+    "schemas": [
+      "qi_data",
+      "auth",
+      "audit",
+      "app_state"
+    ]
+  },
+  "tables": [
+    {
+      "schema": "qi_data",
+      "name": "concept_board",
+      "table_comment": "概念板块资金流（先删后写）",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "nullable": false,
+          "default": null,
+          "comment": "自增主键（IDENTITY）"
+        },
+        {
+          "name": "date",
+          "type": "date",
+          "nullable": false,
+          "default": null,
+          "comment": "交易日"
+        },
+        {
+          "name": "board_name",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": "概念板块名称"
+        },
+        {
+          "name": "change_pct",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "板块涨跌幅（%）"
+        },
+        {
+          "name": "net_flow",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "板块主力净流入（元）"
+        },
+        {
+          "name": "lead_stock",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": "领涨股"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (id)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "concept_board_pk",
+          "def": "CREATE UNIQUE INDEX concept_board_pk ON qi_data.concept_board USING btree (id)"
+        },
+        {
+          "name": "idx_concept_board_date",
+          "def": "CREATE INDEX idx_concept_board_date ON qi_data.concept_board USING btree (date)"
+        }
+      ],
+      "qualified": "qi_data.concept_board",
+      "row_count": 103,
+      "lineage": {
+        "upstream": [
+          "概念板块源（先删后写）"
+        ],
+        "channel": "repo.upsert_concept_board",
+        "consumers": [
+          "概念板块页"
+        ]
+      },
+      "data_meta": {
+        "last_updated": "2027-01-02 19:28:55+08",
+        "row_count": 103,
+        "source": "em"
+      }
+    },
+    {
+      "schema": "qi_data",
+      "name": "data_meta",
+      "table_comment": "表级刷新指纹（table_name 主键；last_updated+row_count 是 SQLite parquet 缓存命中判定与对账的依据）",
+      "columns": [
+        {
+          "name": "table_name",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": "业务表名（不带 schema 前缀）"
+        },
+        {
+          "name": "last_updated",
+          "type": "timestamp with time zone",
+          "nullable": true,
+          "default": null,
+          "comment": "最近刷新时间"
+        },
+        {
+          "name": "row_count",
+          "type": "integer",
+          "nullable": true,
+          "default": null,
+          "comment": "刷新时行数"
+        },
+        {
+          "name": "source",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": "刷新通道标识"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (table_name)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "data_meta_pk",
+          "def": "CREATE UNIQUE INDEX data_meta_pk ON qi_data.data_meta USING btree (table_name)"
+        }
+      ],
+      "qualified": "qi_data.data_meta",
+      "row_count": 10,
+      "lineage": {
+        "upstream": [
+          "各 upsert 通道刷新后写指纹（table_name 主键）"
+        ],
+        "channel": "repo.set_meta / set_meta_if_fresher",
+        "consumers": [
+          "SQLite parquet 缓存命中判定",
+          "03_verify 对账",
+          "表卡行数快照"
+        ]
+      },
+      "data_meta": null
+    },
+    {
+      "schema": "qi_data",
+      "name": "financials",
+      "table_comment": "财务指标长表（PK(code,period,metric_key)；特征工程按披露时点 90 天滞后对齐防前视）",
+      "columns": [
+        {
+          "name": "code",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": "6 位证券代码"
+        },
+        {
+          "name": "period",
+          "type": "date",
+          "nullable": false,
+          "default": null,
+          "comment": "报告期（date，如 2024-12-31）"
+        },
+        {
+          "name": "metric_key",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": "指标键（revenue/net_profit_parent/gross_margin 等，与源 abstract 同名小写）"
+        },
+        {
+          "name": "value",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "指标值（13 位有效数字(元)+6dp(%) 混合：float8 与源 REAL 逐位一致）"
+        },
+        {
+          "name": "unit",
+          "type": "text",
+          "nullable": false,
+          "default": "'元'::text",
+          "comment": "单位（默认 元）"
+        },
+        {
+          "name": "source",
+          "type": "text",
+          "nullable": false,
+          "default": "'akshare.stock_financial_abstract'::text",
+          "comment": "来源（默认 akshare.stock_financial_abstract）"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "nullable": true,
+          "default": null,
+          "comment": "更新时间"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (code, period, metric_key)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "financials_pk",
+          "def": "CREATE UNIQUE INDEX financials_pk ON qi_data.financials USING btree (code, period, metric_key)"
+        }
+      ],
+      "qualified": "qi_data.financials",
+      "row_count": 4682,
+      "lineage": {
+        "upstream": [
+          "akshare stock_financial_abstract（scripts/build_financials.py / qveris）"
+        ],
+        "channel": "repo.upsert_financials（UPSERT (code,period,metric_key)）",
+        "consumers": [
+          "ml/features._financial_factors（披露 90 天滞后 merge_asof 防前视）",
+          "scan_financials → 特征内容哈希 financials_sha256",
+          "资料页"
+        ]
+      },
+      "data_meta": null
+    },
+    {
+      "schema": "qi_data",
+      "name": "fund_flow",
+      "table_comment": "大盘资金流（主力/中单+小单/北向按日；列名构造见 refresh_frames.build_fund_flow_dict，源前 5 列是指数价格须按列名取）",
+      "columns": [
+        {
+          "name": "date",
+          "type": "date",
+          "nullable": false,
+          "default": null,
+          "comment": "交易日"
+        },
+        {
+          "name": "main_flow",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "主力净流入（元）"
+        },
+        {
+          "name": "retail_flow",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "中小单净流入合计（元）"
+        },
+        {
+          "name": "north_flow",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "北向净流入（元；未合成时 NULL）"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (date)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "fund_flow_pk",
+          "def": "CREATE UNIQUE INDEX fund_flow_pk ON qi_data.fund_flow USING btree (date)"
+        }
+      ],
+      "qualified": "qi_data.fund_flow",
+      "row_count": 122,
+      "lineage": {
+        "upstream": [
+          "akshare stock_market_fund_flow（按列名取 主力/中单/小单，前 5 列是指数价格）"
+        ],
+        "channel": "repo.upsert_fund_flow（UPSERT；归一去重）",
+        "consumers": [
+          "大盘资金流页"
+        ]
+      },
+      "data_meta": {
+        "last_updated": "2027-01-02 19:10:15+08",
+        "row_count": 122,
+        "source": "akshare"
+      }
+    },
+    {
+      "schema": "qi_data",
+      "name": "macro_indices",
+      "table_comment": "宏观指标时间序列（长表：一行=一个指标×一日；UNIQUE(date,indicator_name) 支撑 ON CONFLICT）",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "nullable": false,
+          "default": null,
+          "comment": "自增主键（IDENTITY）"
+        },
+        {
+          "name": "date",
+          "type": "date",
+          "nullable": false,
+          "default": null,
+          "comment": "指标日期"
+        },
+        {
+          "name": "indicator_name",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": "指标名（中文，与 akshare 宏观 bundle 同名）"
+        },
+        {
+          "name": "value",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "指标值（未发布的今值落 NULL）"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (id)"
+        },
+        {
+          "kind": "UNIQUE",
+          "def": "UNIQUE (date, indicator_name)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "macro_indices_pk",
+          "def": "CREATE UNIQUE INDEX macro_indices_pk ON qi_data.macro_indices USING btree (id)"
+        },
+        {
+          "name": "macro_indices_uniq",
+          "def": "CREATE UNIQUE INDEX macro_indices_uniq ON qi_data.macro_indices USING btree (date, indicator_name)"
+        }
+      ],
+      "qualified": "qi_data.macro_indices",
+      "row_count": 62,
+      "lineage": {
+        "upstream": [
+          "akshare 宏观 bundle（PMI/CPI/… 长表化）"
+        ],
+        "channel": "repo.upsert_macro_indices（ON CONFLICT (date,indicator_name)；归一去重）",
+        "consumers": [
+          "宏观景气领先指标图",
+          "另类数据仪表盘"
+        ]
+      },
+      "data_meta": {
+        "last_updated": "2027-01-02 19:10:15+08",
+        "row_count": 62,
+        "source": "akshare"
+      }
+    },
+    {
+      "schema": "qi_data",
+      "name": "macro_snapshot",
+      "table_comment": "宏观指标当日全量快照（json 保留键序；akshare 宏观未发布值为 NaN，写库前递归转 NULL）",
+      "columns": [
+        {
+          "name": "date",
+          "type": "date",
+          "nullable": false,
+          "default": null,
+          "comment": "快照日期"
+        },
+        {
+          "name": "data_json",
+          "type": "json",
+          "nullable": true,
+          "default": null,
+          "comment": "快照 JSON（展示型文档）"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "nullable": true,
+          "default": null,
+          "comment": "更新时间"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (date)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "macro_snapshot_pk",
+          "def": "CREATE UNIQUE INDEX macro_snapshot_pk ON qi_data.macro_snapshot USING btree (date)"
+        }
+      ],
+      "qualified": "qi_data.macro_snapshot",
+      "row_count": 4,
+      "lineage": {
+        "upstream": [
+          "akshare 宏观 bundle 当日快照（NaN 递归转 NULL 后 json 落库）"
+        ],
+        "channel": "repo.upsert_macro_snapshot（UPSERT）",
+        "consumers": [
+          "另类数据仪表盘 render_macro_snapshot_cards"
+        ]
+      },
+      "data_meta": {
+        "last_updated": "2027-01-02 19:28:55+08",
+        "row_count": 4,
+        "source": "akshare"
+      }
+    },
+    {
+      "schema": "qi_data",
+      "name": "margin_trading",
+      "table_comment": "沪深两融余额（融资偿还额由余额差反推：昨余额+买入-今余额，源 SSE 无偿还额列）",
+      "columns": [
+        {
+          "name": "date",
+          "type": "date",
+          "nullable": false,
+          "default": null,
+          "comment": "信用交易日期（源 YYYYMMDD 已归一）"
+        },
+        {
+          "name": "buy_amount",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "融资买入额（元）"
+        },
+        {
+          "name": "sell_amount",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "融资偿还额（元，反推）"
+        },
+        {
+          "name": "balance",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "融资融券余额（元）"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (date)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "margin_trading_pk",
+          "def": "CREATE UNIQUE INDEX margin_trading_pk ON qi_data.margin_trading USING btree (date)"
+        }
+      ],
+      "qualified": "qi_data.margin_trading",
+      "row_count": 45,
+      "lineage": {
+        "upstream": [
+          "akshare stock_margin_sse（无偿还额列，由余额差反推 build_margin_frame）"
+        ],
+        "channel": "repo.upsert_margin_trading（UPSERT）",
+        "consumers": [
+          "两融页"
+        ]
+      },
+      "data_meta": {
+        "last_updated": "2027-01-02 19:10:15+08",
+        "row_count": 45,
+        "source": "akshare"
+      }
+    },
+    {
+      "schema": "qi_data",
+      "name": "market_breadth",
+      "table_comment": "市场宽度（涨跌家数/涨跌停，由 stock_spot 真实计算，非外部源）",
+      "columns": [
+        {
+          "name": "date",
+          "type": "date",
+          "nullable": false,
+          "default": null,
+          "comment": "交易日"
+        },
+        {
+          "name": "limit_up",
+          "type": "integer",
+          "nullable": true,
+          "default": null,
+          "comment": "涨停家数"
+        },
+        {
+          "name": "limit_down",
+          "type": "integer",
+          "nullable": true,
+          "default": null,
+          "comment": "跌停家数"
+        },
+        {
+          "name": "up_count",
+          "type": "integer",
+          "nullable": true,
+          "default": null,
+          "comment": "上涨家数"
+        },
+        {
+          "name": "down_count",
+          "type": "integer",
+          "nullable": true,
+          "default": null,
+          "comment": "下跌家数"
+        },
+        {
+          "name": "flat_count",
+          "type": "integer",
+          "nullable": true,
+          "default": null,
+          "comment": "平盘家数"
+        },
+        {
+          "name": "total",
+          "type": "integer",
+          "nullable": true,
+          "default": null,
+          "comment": "合计家数"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (date)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "market_breadth_pk",
+          "def": "CREATE UNIQUE INDEX market_breadth_pk ON qi_data.market_breadth USING btree (date)"
+        }
+      ],
+      "qualified": "qi_data.market_breadth",
+      "row_count": 4,
+      "lineage": {
+        "upstream": [
+          "stock_spot 真实计算（涨跌/平/涨跌停家数），非外部源"
+        ],
+        "channel": "repo.upsert_market_breadth（UPSERT）",
+        "consumers": [
+          "市场情绪仪表盘"
+        ]
+      },
+      "data_meta": {
+        "last_updated": "2027-01-02 19:28:55+08",
+        "row_count": 4,
+        "source": "computed"
+      }
+    },
+    {
+      "schema": "qi_data",
+      "name": "northbound_flow",
+      "table_comment": "北向资金（沪/深股通成交净买额按日合成；ON CONFLICT DO NOTHING 追加语义，qi_app 无 DELETE 权限；2024-08-16 起披露口径变化，净买额止于该日）",
+      "columns": [
+        {
+          "name": "date",
+          "type": "date",
+          "nullable": false,
+          "default": null,
+          "comment": "披露日期"
+        },
+        {
+          "name": "net_flow",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "北向净流入合计（元）"
+        },
+        {
+          "name": "sh_flow",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "沪股通净流入（元）"
+        },
+        {
+          "name": "sz_flow",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "深股通净流入（元）"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (date)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "northbound_flow_pk",
+          "def": "CREATE UNIQUE INDEX northbound_flow_pk ON qi_data.northbound_flow USING btree (date)"
+        }
+      ],
+      "qualified": "qi_data.northbound_flow",
+      "row_count": 2268,
+      "lineage": {
+        "upstream": [
+          "akshare stock_hsgt_hist_em（沪+深 当日成交净买额合成）",
+          "refresh_frames.build_northbound_frame"
+        ],
+        "channel": "repo.upsert_northbound_flow（ON CONFLICT DO NOTHING 追加；全空行不落库）",
+        "consumers": [
+          "资金流页",
+          "另类数据仪表盘"
+        ]
+      },
+      "data_meta": {
+        "last_updated": "2027-01-02 19:10:15+08",
+        "row_count": 2268,
+        "source": "akshare"
+      }
+    },
+    {
+      "schema": "qi_data",
+      "name": "predictions_log",
+      "table_comment": "模型预测流水（UNIQUE(model_id,asof_date,code) 幂等键：重复渲染不翻倍；曾遭越权删除 ~16 万行，qi_app 无 DELETE 权限）",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "nullable": false,
+          "default": null,
+          "comment": "自增主键（IDENTITY）"
+        },
+        {
+          "name": "ts",
+          "type": "timestamp with time zone",
+          "nullable": false,
+          "default": null,
+          "comment": "写入时间"
+        },
+        {
+          "name": "model_id",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": "模型标识（models/ 下产物 id）"
+        },
+        {
+          "name": "code",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": "6 位证券代码"
+        },
+        {
+          "name": "asof_date",
+          "type": "date",
+          "nullable": false,
+          "default": null,
+          "comment": "预测基准日"
+        },
+        {
+          "name": "pred_20d",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "20 日前瞻预测收益（完整 float64，禁止 real/numeric(p,s)）"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "CHECK",
+          "def": "CHECK ((code ~ '^[0-9]{6}$'::text))"
+        },
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (id)"
+        },
+        {
+          "kind": "UNIQUE",
+          "def": "UNIQUE (model_id, asof_date, code)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_predictions_log_code",
+          "def": "CREATE INDEX idx_predictions_log_code ON qi_data.predictions_log USING btree (code, asof_date)"
+        },
+        {
+          "name": "predictions_log_pk",
+          "def": "CREATE UNIQUE INDEX predictions_log_pk ON qi_data.predictions_log USING btree (id)"
+        },
+        {
+          "name": "predictions_log_uniq",
+          "def": "CREATE UNIQUE INDEX predictions_log_uniq ON qi_data.predictions_log USING btree (model_id, asof_date, code)"
+        }
+      ],
+      "qualified": "qi_data.predictions_log",
+      "row_count": 800,
+      "lineage": {
+        "upstream": [
+          "ml/train 产物 + ml/monitor 渲染（UNIQUE(model_id,asof_date,code) 幂等）"
+        ],
+        "channel": "repo.insert_predictions（幂等键，重复渲染不翻倍）",
+        "consumers": [
+          "预测展示页",
+          "回测/归因"
+        ]
+      },
+      "data_meta": null
+    },
+    {
+      "schema": "qi_data",
+      "name": "quality_log",
+      "table_comment": "数据质量门禁结论（PASS/WARN/FAIL + 明细 jsonb；append 增量）",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "nullable": false,
+          "default": null,
+          "comment": "自增主键（IDENTITY）"
+        },
+        {
+          "name": "ts",
+          "type": "timestamp with time zone",
+          "nullable": false,
+          "default": null,
+          "comment": "质检时间"
+        },
+        {
+          "name": "overall",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": "总体结论（PASS/WARN/FAIL）"
+        },
+        {
+          "name": "details_json",
+          "type": "jsonb",
+          "nullable": true,
+          "default": null,
+          "comment": "逐项明细（jsonb）"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "CHECK",
+          "def": "CHECK ((overall = ANY (ARRAY['PASS'::text, 'WARN'::text, 'FAIL'::text])))"
+        },
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (id)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "quality_log_pk",
+          "def": "CREATE UNIQUE INDEX quality_log_pk ON qi_data.quality_log USING btree (id)"
+        }
+      ],
+      "qualified": "qi_data.quality_log",
+      "row_count": 7,
+      "lineage": {
+        "upstream": [
+          "scripts/data_quality.py 门禁结论"
+        ],
+        "channel": "repo.insert_quality_log（append）",
+        "consumers": [
+          "质检页",
+          "production_check"
+        ]
+      },
+      "data_meta": null
+    },
+    {
+      "schema": "qi_data",
+      "name": "sector_flow",
+      "table_comment": "行业板块资金流（东财→同花顺 stock_fund_flow_industry→stock_sector_spot 三级兜底链；先删后写）",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "nullable": false,
+          "default": null,
+          "comment": "自增主键（IDENTITY）"
+        },
+        {
+          "name": "date",
+          "type": "date",
+          "nullable": false,
+          "default": null,
+          "comment": "交易日"
+        },
+        {
+          "name": "sector_name",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": "板块名称（中文，来自源；列映射见 repo 层）"
+        },
+        {
+          "name": "change_pct",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "板块涨跌幅（%）"
+        },
+        {
+          "name": "net_flow",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "板块主力净流入（元）"
+        },
+        {
+          "name": "lead_stock",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": "领涨股"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (id)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_sector_flow_date",
+          "def": "CREATE INDEX idx_sector_flow_date ON qi_data.sector_flow USING btree (date)"
+        },
+        {
+          "name": "sector_flow_pk",
+          "def": "CREATE UNIQUE INDEX sector_flow_pk ON qi_data.sector_flow USING btree (id)"
+        }
+      ],
+      "qualified": "qi_data.sector_flow",
+      "row_count": 95,
+      "lineage": {
+        "upstream": [
+          "东财 stock_board_industry_name_em → 同花顺 stock_fund_flow_industry → stock_sector_spot（三级兜底链）"
+        ],
+        "channel": "repo.upsert_sector_flow（先删后写）",
+        "consumers": [
+          "板块资金流页"
+        ]
+      },
+      "data_meta": {
+        "last_updated": "2027-01-02 19:28:55+08",
+        "row_count": 95,
+        "source": "akshare"
+      }
+    },
+    {
+      "schema": "qi_data",
+      "name": "stock_history",
+      "table_comment": "A股日线行情（列序严格镜像源表；PK(code,date)；特征工程全表扫走 parquet 缓存/PG scan_history，勿逐码查询）",
+      "columns": [
+        {
+          "name": "code",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": "6 位证券代码（text 保留前导零，禁止 integer 化）"
+        },
+        {
+          "name": "date",
+          "type": "date",
+          "nullable": false,
+          "default": null,
+          "comment": "交易日（date）"
+        },
+        {
+          "name": "open",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "开盘价（元）"
+        },
+        {
+          "name": "close",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "收盘价（元）"
+        },
+        {
+          "name": "high",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "最高价（元）"
+        },
+        {
+          "name": "low",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "最低价（元）"
+        },
+        {
+          "name": "volume",
+          "type": "bigint",
+          "nullable": true,
+          "default": null,
+          "comment": "成交量（手，整数值 bigint）"
+        },
+        {
+          "name": "amount",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "成交额（元）"
+        },
+        {
+          "name": "pct_change",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "涨跌幅（%，百分数单位与源一致）"
+        },
+        {
+          "name": "turnover",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "换手率（%）"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "CHECK",
+          "def": "CHECK ((code ~ '^[0-9]{6}$'::text))"
+        },
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (code, date)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_stock_history_date",
+          "def": "CREATE INDEX idx_stock_history_date ON qi_data.stock_history USING btree (date)"
+        },
+        {
+          "name": "stock_history_pk",
+          "def": "CREATE UNIQUE INDEX stock_history_pk ON qi_data.stock_history USING btree (code, date)"
+        }
+      ],
+      "qualified": "qi_data.stock_history",
+      "row_count": 194146,
+      "lineage": {
+        "upstream": [
+          "akshare/QVeris 兜底",
+          "refresh_data.step1(交易日线)",
+          "qi_etl 全量替换"
+        ],
+        "channel": "repo.upsert_stock_history（UPSERT，ON CONFLICT (code,date)）",
+        "consumers": [
+          "ml/features.build_from_inputs（特征矩阵，经 parquet 缓存/scan_history）",
+          "app K线/行情页",
+          "refresh_data._ensure_stock_spot_from_history（spot 回填兜底）",
+          "market_breadth 计算"
+        ]
+      },
+      "data_meta": {
+        "last_updated": "2027-01-02 19:28:55+08",
+        "row_count": 194146,
+        "source": "akshare"
+      }
+    },
+    {
+      "schema": "qi_data",
+      "name": "stock_profile",
+      "table_comment": "个股展示型资料文档（json 保留键序，jsonb 会打乱渲染顺序）",
+      "columns": [
+        {
+          "name": "code",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": "6 位证券代码"
+        },
+        {
+          "name": "data_json",
+          "type": "json",
+          "nullable": true,
+          "default": null,
+          "comment": "资料 JSON（展示型文档，逐字保留键序）"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "nullable": true,
+          "default": null,
+          "comment": "更新时间"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "CHECK",
+          "def": "CHECK ((code ~ '^[0-9]{6}$'::text))"
+        },
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (code)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "stock_profile_pk",
+          "def": "CREATE UNIQUE INDEX stock_profile_pk ON qi_data.stock_profile USING btree (code)"
+        }
+      ],
+      "qualified": "qi_data.stock_profile",
+      "row_count": 2,
+      "lineage": {
+        "upstream": [
+          "展示型资料文档（SQLite 时代产物，随迁移）"
+        ],
+        "channel": "repo.upsert_stock_profile",
+        "consumers": [
+          "个股资料页（json 键序逐字保留）"
+        ]
+      },
+      "data_meta": null
+    },
+    {
+      "schema": "qi_data",
+      "name": "stock_spot",
+      "table_comment": "A股实时快照（每交易日收盘刷新；spot 缺失时由 stock_history 尾行回填兜底）",
+      "columns": [
+        {
+          "name": "code",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": "6 位证券代码"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": "证券简称"
+        },
+        {
+          "name": "latest_price",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "最新价（元）"
+        },
+        {
+          "name": "change_pct",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "当日涨跌幅（%）"
+        },
+        {
+          "name": "pe_ttm",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "市盈率 TTM"
+        },
+        {
+          "name": "pb",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "市净率"
+        },
+        {
+          "name": "total_mv",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "总市值（元）"
+        },
+        {
+          "name": "turnover_rate",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "换手率（%）"
+        },
+        {
+          "name": "amount",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "成交额（元）"
+        },
+        {
+          "name": "change_pct_60d",
+          "type": "double precision",
+          "nullable": true,
+          "default": null,
+          "comment": "60 日涨跌幅（%）"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "nullable": true,
+          "default": null,
+          "comment": "快照时间"
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "CHECK",
+          "def": "CHECK ((code ~ '^[0-9]{6}$'::text))"
+        },
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (code)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "stock_spot_pk",
+          "def": "CREATE UNIQUE INDEX stock_spot_pk ON qi_data.stock_spot USING btree (code)"
+        }
+      ],
+      "qualified": "qi_data.stock_spot",
+      "row_count": 2,
+      "lineage": {
+        "upstream": [
+          "东财 push2 直连 / akshare spot（代理断连时 QVeris 兜底）",
+          "stock_history 尾行回填"
+        ],
+        "channel": "repo.upsert_stock_spot（UPSERT）",
+        "consumers": [
+          "app 行情看板",
+          "market_breadth 真实计算",
+          "qveris_source 排序取 top_n"
+        ]
+      },
+      "data_meta": {
+        "last_updated": "2027-01-02 19:28:55+08",
+        "row_count": 2,
+        "source": "eastmoney"
+      }
+    },
+    {
+      "schema": "auth",
+      "name": "activation_codes",
+      "table_comment": "试用/激活码（唯一 code；核销记录 used_by/used_at）",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "code",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "created_by",
+          "type": "bigint",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "is_used",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": null
+        },
+        {
+          "name": "used_by",
+          "type": "bigint",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "used_at",
+          "type": "timestamp with time zone",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "note",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "FK",
+          "def": "FOREIGN KEY (used_by) REFERENCES auth.users(id) ON DELETE SET NULL"
+        },
+        {
+          "kind": "FK",
+          "def": "FOREIGN KEY (created_by) REFERENCES auth.users(id) ON DELETE SET NULL"
+        },
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (id)"
+        },
+        {
+          "kind": "UNIQUE",
+          "def": "UNIQUE (code)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "activation_codes_code_uniq",
+          "def": "CREATE UNIQUE INDEX activation_codes_code_uniq ON auth.activation_codes USING btree (code)"
+        },
+        {
+          "name": "activation_codes_pk",
+          "def": "CREATE UNIQUE INDEX activation_codes_pk ON auth.activation_codes USING btree (id)"
+        }
+      ],
+      "qualified": "auth.activation_codes",
+      "row_count": 0,
+      "lineage": {
+        "upstream": [
+          "管理员生成"
+        ],
+        "channel": "INSERT/UPDATE 核销",
+        "consumers": [
+          "试用开通"
+        ]
+      }
+    },
+    {
+      "schema": "auth",
+      "name": "login_history",
+      "table_comment": "登录历史（append-only 语义，qi_app 只 INSERT）",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "user_id",
+          "type": "bigint",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "login_time",
+          "type": "timestamp with time zone",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "ip_address",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "user_agent",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "FK",
+          "def": "FOREIGN KEY (user_id) REFERENCES auth.users(id) ON DELETE RESTRICT"
+        },
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (id)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_login_history_user_time",
+          "def": "CREATE INDEX idx_login_history_user_time ON auth.login_history USING btree (user_id, login_time)"
+        },
+        {
+          "name": "login_history_pk",
+          "def": "CREATE UNIQUE INDEX login_history_pk ON auth.login_history USING btree (id)"
+        }
+      ],
+      "qualified": "auth.login_history",
+      "row_count": 144,
+      "lineage": {
+        "upstream": [
+          "每次登录"
+        ],
+        "channel": "INSERT only",
+        "consumers": [
+          "安全审计"
+        ]
+      }
+    },
+    {
+      "schema": "auth",
+      "name": "registration_attempts",
+      "table_comment": "注册尝试风控流水（按 IP 限流依据）",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "ip_address",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "attempt_time",
+          "type": "timestamp with time zone",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (id)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_registration_attempts_ip_time",
+          "def": "CREATE INDEX idx_registration_attempts_ip_time ON auth.registration_attempts USING btree (ip_address, attempt_time)"
+        },
+        {
+          "name": "registration_attempts_pk",
+          "def": "CREATE UNIQUE INDEX registration_attempts_pk ON auth.registration_attempts USING btree (id)"
+        }
+      ],
+      "qualified": "auth.registration_attempts",
+      "row_count": 2,
+      "lineage": {
+        "upstream": [
+          "注册尝试"
+        ],
+        "channel": "INSERT",
+        "consumers": [
+          "IP 限流风控"
+        ]
+      }
+    },
+    {
+      "schema": "auth",
+      "name": "usage_log",
+      "table_comment": "功能使用流水（append-only 语义，qi_app 只 INSERT）",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "user_id",
+          "type": "bigint",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "action",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "page",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "timestamp",
+          "type": "timestamp with time zone",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "details_json",
+          "type": "jsonb",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "FK",
+          "def": "FOREIGN KEY (user_id) REFERENCES auth.users(id) ON DELETE RESTRICT"
+        },
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (id)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_usage_log_user_time",
+          "def": "CREATE INDEX idx_usage_log_user_time ON auth.usage_log USING btree (user_id, \"timestamp\")"
+        },
+        {
+          "name": "usage_log_pk",
+          "def": "CREATE UNIQUE INDEX usage_log_pk ON auth.usage_log USING btree (id)"
+        }
+      ],
+      "qualified": "auth.usage_log",
+      "row_count": 287,
+      "lineage": {
+        "upstream": [
+          "功能调用埋点"
+        ],
+        "channel": "INSERT only",
+        "consumers": [
+          "用量统计"
+        ]
+      }
+    },
+    {
+      "schema": "auth",
+      "name": "users",
+      "table_comment": "注册用户（只软删 is_active=false；硬删被 login_history/usage_log/audit FK RESTRICT 拦截）",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "username",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "email",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "password_hash",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "is_admin",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": null
+        },
+        {
+          "name": "trial_used",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": null
+        },
+        {
+          "name": "trial_started_at",
+          "type": "timestamp with time zone",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "is_active",
+          "type": "boolean",
+          "nullable": false,
+          "default": "true",
+          "comment": null
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (id)"
+        },
+        {
+          "kind": "UNIQUE",
+          "def": "UNIQUE (username)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "users_pk",
+          "def": "CREATE UNIQUE INDEX users_pk ON auth.users USING btree (id)"
+        },
+        {
+          "name": "users_username_uniq",
+          "def": "CREATE UNIQUE INDEX users_username_uniq ON auth.users USING btree (username)"
+        }
+      ],
+      "qualified": "auth.users",
+      "row_count": 10,
+      "lineage": {
+        "upstream": [
+          "注册/试用激活流程"
+        ],
+        "channel": "repo（软删 is_active=false）",
+        "consumers": [
+          "登录/权限/试用额度"
+        ]
+      }
+    },
+    {
+      "schema": "audit",
+      "name": "audit_log",
+      "table_comment": "DataAgent 问答审计（append-only：UPDATE/DELETE/TRUNCATE 被触发器拒绝；qi_audit_writer 列级 INSERT 无读权限）",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "ts",
+          "type": "timestamp with time zone",
+          "nullable": false,
+          "default": "now()",
+          "comment": null
+        },
+        {
+          "name": "user_id",
+          "type": "bigint",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "username",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "session_id",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "question",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "sql_text",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "row_count",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": null
+        },
+        {
+          "name": "truncated",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": null
+        },
+        {
+          "name": "result_sha256",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "result_sample",
+          "type": "jsonb",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "latency_ms",
+          "type": "integer",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "error_msg",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "app_version",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "CHECK",
+          "def": "CHECK ((status = ANY (ARRAY['OK'::text, 'DENIED'::text, 'ERROR'::text, 'TRUNCATED'::text])))"
+        },
+        {
+          "kind": "CHECK",
+          "def": "CHECK ((row_count >= 0))"
+        },
+        {
+          "kind": "FK",
+          "def": "FOREIGN KEY (user_id) REFERENCES auth.users(id) ON DELETE RESTRICT"
+        },
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (id)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "audit_log_pk",
+          "def": "CREATE UNIQUE INDEX audit_log_pk ON audit.audit_log USING btree (id)"
+        },
+        {
+          "name": "idx_audit_log_ts",
+          "def": "CREATE INDEX idx_audit_log_ts ON audit.audit_log USING btree (ts)"
+        },
+        {
+          "name": "idx_audit_log_user_time",
+          "def": "CREATE INDEX idx_audit_log_user_time ON audit.audit_log USING btree (user_id, ts)"
+        }
+      ],
+      "qualified": "audit.audit_log",
+      "row_count": 1,
+      "lineage": {
+        "upstream": [
+          "DataAgent 问答"
+        ],
+        "channel": "qi_audit_writer 列级 INSERT（append-only 触发器）",
+        "consumers": [
+          "回答页脚审计编号",
+          "合规审计"
+        ]
+      }
+    },
+    {
+      "schema": "audit",
+      "name": "event_log",
+      "table_comment": "通用 AuditEvent 审计（QI-DL-037，与 db/audit.py AuditEvent 列一一对应；append-only）",
+      "columns": [
+        {
+          "name": "event_id",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "ts",
+          "type": "timestamp with time zone",
+          "nullable": false,
+          "default": "now()",
+          "comment": null
+        },
+        {
+          "name": "actor",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "action",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "resource",
+          "type": "text",
+          "nullable": true,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "outcome",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "detail_json",
+          "type": "text",
+          "nullable": false,
+          "default": "'{}'::text",
+          "comment": null
+        },
+        {
+          "name": "schema_v",
+          "type": "integer",
+          "nullable": false,
+          "default": "1",
+          "comment": null
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (event_id)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "event_log_pkey",
+          "def": "CREATE UNIQUE INDEX event_log_pkey ON audit.event_log USING btree (event_id)"
+        },
+        {
+          "name": "idx_event_log_action_ts",
+          "def": "CREATE INDEX idx_event_log_action_ts ON audit.event_log USING btree (action, ts)"
+        },
+        {
+          "name": "idx_event_log_ts",
+          "def": "CREATE INDEX idx_event_log_ts ON audit.event_log USING btree (ts)"
+        }
+      ],
+      "qualified": "audit.event_log",
+      "row_count": 22,
+      "lineage": {
+        "upstream": [
+          "db/audit.py AuditEvent"
+        ],
+        "channel": "qi_audit_writer 列级 INSERT（append-only 触发器）",
+        "consumers": [
+          "通用事件审计"
+        ]
+      }
+    },
+    {
+      "schema": "app_state",
+      "name": "documents",
+      "table_comment": "运行期 JSON 文档（namespace+doc_id 主键；orders/tasks/alerts 等；version 乐观并发）",
+      "columns": [
+        {
+          "name": "namespace",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "doc_id",
+          "type": "text",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "payload",
+          "type": "jsonb",
+          "nullable": false,
+          "default": null,
+          "comment": null
+        },
+        {
+          "name": "version",
+          "type": "bigint",
+          "nullable": false,
+          "default": "1",
+          "comment": null
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "nullable": false,
+          "default": "now()",
+          "comment": null
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "PK",
+          "def": "PRIMARY KEY (namespace, doc_id)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "documents_pkey",
+          "def": "CREATE UNIQUE INDEX documents_pkey ON app_state.documents USING btree (namespace, doc_id)"
+        }
+      ],
+      "qualified": "app_state.documents",
+      "row_count": 0,
+      "lineage": {
+        "upstream": [
+          "orders/tasks/alerts 运行期 JSON"
+        ],
+        "channel": "UPSERT (namespace,doc_id)",
+        "consumers": [
+          "运行期文档状态"
+        ]
+      }
+    }
+  ],
+  "missing_lineage": []
+}

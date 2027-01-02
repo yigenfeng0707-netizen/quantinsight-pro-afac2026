@@ -225,6 +225,28 @@ python refresh_data.py --schedule            # 内置调度：工作日 09:00–
 
 **边界**：`stock_spot` 依赖东财全量行情或 history 回填，东财被封且无 history 时为空；上交所两融只覆盖沪市；北向 2024-08-19 后交易所不再披露当日净买额（数据到 2024-08-16 为止，属数据源事实非缺陷）。测试：`tests/test_refresh_frames_unit.py`（26）+ `test_pg_repository_integration.py::test_qi_dl060_multisource_column_maps_and_date_norm_on_pg`（真实 PG）。
 
+## 表卡/血缘自动化（QI-DL-063，2027-01-02）
+
+`06_table_cards.py` 从**活库**读 `information_schema` + `pg_description`（COMMENT）+ 约束/索引/行数/`data_meta` 刷新指纹，
+与内置血缘映射（上游管线 → 表 → 消费方）合并，生成 Data 域表卡（对接 06 号 QI-DA-007 本体 Data 域）：
+
+```bash
+# 守卫模式：qi_data 表+列、其余 schema 表级必须有 COMMENT（ci_run.sh step 06 自动执行）
+python deploy/pg/06_table_cards.py --pg-admin-dsn "$QI_ADMIN_DSN" --check
+#   → 期望 "RESULT: PASS — comment coverage 100%（qi_data 15 表 83 列全注释；其余 schema 表级注释齐全）"
+
+# 生成模式：Markdown + JSON 表卡
+python deploy/pg/06_table_cards.py --pg-admin-dsn "$QI_ADMIN_DSN" \
+    --out-md deploy/pg/table_cards.md --out-json deploy/pg/table_cards.json
+```
+
+- **COMMENT 的权威来源在 `01_schema.sql`（§3.9）**：23 张表级 COMMENT + qi_data 83 条列级 COMMENT（含单位/反推口径/兜底链/
+  幂等键等运维要点）；COMMENT 天然幂等。**新增列必须同步补 COMMENT**——`06 --check`（CI step 06）会拦，单测
+  `tests/test_table_cards_unit.py` 静态解析 01_schema.sql 提前挡。
+- 表卡与 schema 永不漂移：生成器只读不改，表卡读的就是活库生效的同一份 COMMENT；行数/最近刷新为生成时快照。
+- 血缘映射为静态人工维护（代码标识可追溯）；新表缺映射只 WARN 不 fail，`LINEAGE` 缺项由单测硬断言。
+- CI：`db-gates.yml` 的 pg-migration job 顺序为 **00→06**（06 断言 `RESULT: PASS — comment coverage 100%`）。
+
 ## 备注
 - 改 `02_migrate.py` 的 `TABLES` 后须重跑 `python gen_verify.py` 再生成 `03_verify.sql`；`04_reconcile.py` 与 02 共用同一份转换/去重代码。
 - `05_guard_selfcheck.py` 须在 02 之后运行（用例读取迁移数据），依赖 numpy/pandas/sqlalchemy/psycopg_pool 模拟应用侧行为（G1–G5）。
@@ -234,7 +256,7 @@ python refresh_data.py --schedule            # 内置调度：工作日 09:00–
 
 ## CI（GitHub Actions）
 
-`.github/workflows/db-gates.yml`（名 `DB Gates`）在 `ubuntu-latest` 上用 `postgres:17-alpine` service container（库 `qi`、`127.0.0.1:5432`、`TZ`/`PGTZ=Asia/Shanghai`、`pg_isready` 健康检查）跑上面的命令序列 1→5：
+`.github/workflows/db-gates.yml`（名 `DB Gates`）在 `ubuntu-latest` 上用 `postgres:17-alpine` service container（库 `qi`、`127.0.0.1:5432`、`TZ`/`PGTZ=Asia/Shanghai`、`pg_isready` 健康检查）跑上面的命令序列 1→6：
 
 - **触发**：`deploy/pg/**`、`streamlit_app/data/qi_data.db`、`streamlit_app/data/users.db` 或该 workflow 文件变化的 push / PR（→ `main`），以及手动 `workflow_dispatch`；`timeout-minutes: 15`、`permissions: contents: read`，仓库守卫同 quality-gate。
 - **判定**：`04_reconcile.py` 必须输出 `RESULT: PASS — all tables bit-identical`、`05_guard_selfcheck.py` 必须输出 `RESULT: PASS — 45/45 cases passed`，且任一步非零退出即 job 失败（PR 检查红叉）。各步日志、`timings.tsv` 与 manifest 以 artifact `db-gates-logs` 上传（`if: always()`），汇总写入 step summary。口令为固定的一次性 CI 占位值（不是 secret）。
