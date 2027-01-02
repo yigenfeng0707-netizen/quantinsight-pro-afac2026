@@ -20,6 +20,7 @@ APP_DIR = Path(__file__).resolve().parents[1]
 SCRIPTS = APP_DIR / "scripts"
 MONITOR = SCRIPTS / "pg_monitor.py"
 SHADOW = SCRIPTS / "pg_shadow_diff.py"
+SHADOW_DB = APP_DIR / "db" / "shadow_diff.py"
 
 PG_DSN = os.environ.get("QI_TEST_PG_DSN", "").strip()
 SQLITE_DB = os.environ.get("QI_TEST_PG_SQLITE_DB", "").strip()
@@ -157,7 +158,11 @@ def test_shadow_diff_resolve_dsn_precedence(monkeypatch):
     monkeypatch.delenv("QI_PG_RO_DSN")
     monkeypatch.setenv("QI_PG_ADMIN_PW", "pw")
     assert sd.resolve_pg_dsn() == "postgresql://postgres:pw@127.0.0.1:5432/qi"
-    assert len(sd.TABLES) == 15 and "stock_history" in sd.TABLES and "predictions_log" in sd.TABLES
+    # 数据访问/比对逻辑在 db/shadow_diff.py（G8 边界：sqlalchemy/read_sql 只在 db/ 内）
+    sdb = _load(SHADOW_DB, "db_shadow_diff_under_test_1")
+    assert len(sdb.TABLES) == 15 and "stock_history" in sdb.TABLES and "predictions_log" in sdb.TABLES
+    # 数据访问原语只在 db/ 内：由 tests/test_boundary_lint.py（G8）守卫，此处只锁 CLI 走 db.shadow_diff
+    assert "from db.shadow_diff import run_diff" in SHADOW.read_text(encoding="utf-8")
 
 
 def test_shadow_diff_cli_missing_dsn_rc2():
@@ -175,8 +180,8 @@ def test_shadow_diff_cli_missing_dsn_rc2():
 
 @pytest.mark.skipif(not (PG_DSN and SQLITE_DB), reason="QI_TEST_PG_DSN / QI_TEST_PG_SQLITE_DB 未设置")
 def test_shadow_diff_sqlite_vs_real_pg_zero_diff():
-    sd = _load(SHADOW, "pg_shadow_diff_under_test_2")
-    res = sd.run_diff(SQLITE_DB, PG_DSN)
+    sdb = _load(SHADOW_DB, "db_shadow_diff_under_test_2")
+    res = sdb.run_diff(SQLITE_DB, PG_DSN)
     assert res["ok"] is True, res.get("diff_detail")
     assert res["tables"] == 15 and res["diffs"] == 0
     assert res["rows"]["stock_history"] == 194145
