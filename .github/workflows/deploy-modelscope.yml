@@ -78,8 +78,11 @@ jobs:
             --exclude='*.db-shm' \
             --exclude='*.db-wal' \
             streamlit_app/ studio/
-          # 部署配置（Dockerfile / ms_deploy.json）
+          # 部署配置（Dockerfile / ms_deploy.json / entrypoint.sh）
           cp deploy/modelscope/* studio/
+          # 容器内 PG 首次迁移工件（QI_DB_BACKEND=postgres 时由 scripts/pg_bootstrap.py 调用）
+          mkdir -p studio/deploy_pg
+          cp deploy/pg/01_schema.sql deploy/pg/02_migrate.py studio/deploy_pg/
           # 财报引导脚本（容器启动后台拉取 financials）
           mkdir -p studio/scripts
           cp scripts/build_financials.py studio/scripts/

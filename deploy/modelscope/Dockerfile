@@ -3,9 +3,13 @@
 FROM python:3.11-slim
 
 # 中文字体（matplotlib 中文图表不乱码）+ curl（健康探测）
+# PostgreSQL 17（Debian trixie 主仓，与 QI-DL-031/039/040 验证版本同大版本）：
+# 仅 QI_DB_BACKEND=postgres 时由 entrypoint 启动（容器本地 PGDATA + /mnt/workspace 单文件快照）。
 RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-noto-cjk \
     curl \
+    postgresql \
+    postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
