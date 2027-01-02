@@ -278,3 +278,58 @@ def test_full_replace_atomic_rollback_and_meta_counts_on_pg(repos, monkeypatch):
             cnt = int(conn.execute(text(f"SELECT COUNT(*) FROM {tbl}")).scalar())
             mr = conn.execute(text("SELECT row_count FROM data_meta WHERE table_name=:t"), {"t": tbl}).one()
             assert cnt >= 2 and int(mr[0]) == cnt
+
+
+# ==================================================================
+# QI-DL-060 多源列映射 + 日期归一（真实 PG date 列）
+# ==================================================================
+
+def test_qi_dl060_multisource_column_maps_and_date_norm_on_pg(repos):
+    """akshare 多源列（当日成交净买额 / 行业-涨跌幅 / 净额 / 信用交易日期）与
+    8 位日期、中文月份、同义日期键去重在真实 PG 上的验证。"""
+    from features.refresh_frames import build_margin_frame
+
+    mkt = repos["mkt"]
+
+    # 1) 北向：中文列 + 2024-08 后未披露行（三列全 NaN）不落库、坏日期行丢弃
+    nb = pd.DataFrame({"日期": ["2099-10-01", "2099-10-02", "bad"],
+                       "当日净流入": [10.5, None, 1.0],
+                       "沪股通净流入": [None, None, None],
+                       "深股通净流入": [5.0, None, None]})
+    assert mkt.upsert_northbound_flow(nb) == 1
+    with mkt.read() as conn:
+        r = conn.execute(text("SELECT net_flow, sh_flow, sz_flow FROM northbound_flow WHERE date=:d"),
+                         {"d": "2099-10-01"}).one()
+    assert float(r[0]) == 10.5 and r[1] is None and float(r[2]) == 5.0
+
+    # 2) 两融：YYYYMMDD 归一 + 偿还额反推（首行无前值 → NULL）
+    frame = build_margin_frame(pd.DataFrame({
+        "信用交易日期": ["20991030", "20991031"],
+        "融资余额": [100, 110], "融资买入额": [20, 30]}))
+    assert mkt.upsert_margin_trading(frame) == 2
+    with mkt.read() as conn:
+        rows = conn.execute(text("SELECT date, buy_amount, sell_amount, balance FROM margin_trading "
+                                 "WHERE date >= :d ORDER BY date"), {"d": "2099-10-30"}).all()
+    assert [(str(r[0]), float(r[1]), r[2], float(r[3])) for r in rows] == [
+        ("2099-10-30", 20.0, None, 100.0), ("2099-10-31", 30.0, 20.0, 110.0)]
+
+    # 3) 板块：同花顺行业资金流列名（行业 / 行业-涨跌幅 / 净额 / 领涨股）
+    assert mkt.upsert_sector_flow(pd.DataFrame({
+        "行业": ["软件开发", "IT服务"], "行业-涨跌幅": [7.71, 5.21],
+        "净额": [71.66, 41.83], "领涨股": ["众诚科技", "博睿数据"]}), today="2099-10-31") == 2
+    with mkt.read() as conn:
+        secs = conn.execute(text("SELECT sector_name, change_pct, net_flow, lead_stock FROM sector_flow "
+                                 "WHERE date = :d ORDER BY sector_name"), {"d": "2099-10-31"}).all()
+    assert [(r[0], float(r[1]), float(r[2]), r[3]) for r in secs] == [
+        ("IT服务", 5.21, 41.83, "博睿数据"), ("软件开发", 7.71, 71.66, "众诚科技")]
+
+    # 4) 资金流：同义日期键（8 位与 ISO）归一后去重，PG ON CONFLICT 不发生同行二次冲突
+    assert mkt.upsert_fund_flow({"2099-12-31": {"main_flow": 1.0}, "20991231": {"main_flow": 2.0}}) == 1
+    with mkt.read() as conn:
+        v = conn.execute(text("SELECT main_flow FROM fund_flow WHERE date=:d"), {"d": "2099-12-31"}).one()
+    assert float(v[0]) == 2.0  # 保留最后一条
+
+    # 5) 宏观：中文月份归一 + 同 (date, indicator) 去重
+    assert mkt.upsert_macro_indices({"CPI_DL060": {"2099-10-01": 1.0, "2099年10月": 2.0}}) == 1
+    mi = mkt.get_macro_indices()
+    assert mi["CPI_DL060"] == {"2099-10-01": 2.0}

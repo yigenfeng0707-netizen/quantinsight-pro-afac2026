@@ -198,6 +198,33 @@ python deploy/pg/pg_export_users.py --pg-dsn "postgresql://qi_app:<口令>@127.0
 
 **边界**：容器内 PG 方案下容器无远程 shell，线上回滚若 PG 期间有新用户写入无法在容器内执行本脚本（只能 `disable` 切回切换前 SQLite 快照；新用户留在 PG 快照 `/mnt/workspace/qi/snap/pg/qi.dump`，再次 `enable` 可恢复）；本地 PG / CI / 快照还原出的 PG / 未来 RDS 均可直接运行。导出只覆盖 `auth` 五表（`qi_data` 业务表由 02/04 体系负责，不在回滚回灌范围）。
 
+## 数据仓库刷新：8 张空表落库 + 调度器（QI-DL-060，2027-01-02）
+
+`streamlit_app/refresh_data.py` 是数仓的唯一写入入口（跨后端：默认 SQLite，`QI_DB_BACKEND=postgres QI_PG_DSN=...` 时写 PG）。
+QI-DL-060 把它修到「在开发/训练机按 cron 跑一次，8 张此前为空的表就有真实数据、`data_meta` 新鲜度真实化」：
+
+```bash
+# 开发/训练机（Windows 无 cron 用内置调度；Linux 用 cron）
+cd streamlit_app && QI_DB_BACKEND=postgres QI_PG_DSN="postgresql://qi_etl:<pw>@127.0.0.1:5433/qi" python refresh_data.py
+python refresh_data.py --schedule            # 内置调度：工作日 09:00–15:30 每 30min 快速 + 16:00 完整（可 --quick-minutes/--full-at/--max-runs）
+# cron 等价（见文件头注释）；每次运行末行输出 [refresh] {ts, full, ok, success/total, elapsed_s, backend, steps, rows} JSON 供 grep/采集
+```
+
+**数据源与修复（2027-01-02 本机实测）**：东财 push2 直连与 `stock_zh_a_spot_em`/`stock_board_industry_name_em` 被代理断连，
+依次回退 Baostock→akshare 备用接口。帧构造抽为纯函数模块 `features/refresh_frames.py`（无 IO，26 单测覆盖）：
+- 北向 `stock_hsgt_hist_em("沪股通"/"深股通")` 列 `当日成交净买额`，2024-08-19 后未披露（NaN）——合并两侧、只落有披露的日期（2,264 行），不再 `fillna(0)` 写假 0；
+- 大盘资金流 `stock_market_fund_flow` 按**列名**取 `主力净流入-净额`（main）、`中单+小单净流入-净额`（retail），不再按 iloc 位置取列（原实现取到的是指数价格）；
+- 两融 `stock_margin_sse` 列 `信用交易日期`（`YYYYMMDD`）→ 仓库层 `norm_date_str` 统一归一为 ISO；接口无「融资偿还额」，按 余额(昨)+买入-余额(今) 反推；
+- 宏观 `2008年12月份` → `2008-12-01`；`upsert_macro_snapshot` 递归把 NaN/±inf 转 None（`json.dumps` 默认写 `NaN` 字面量，PG `json` 列直接拒绝）；
+- 东财路径「成功」改判据为**实际落库行数 > 0**（原 Baostock 板块兜底 0 行也报 ✅，导致 sector_flow 永远空表）；北向为追加语义，重跑 0 新增不算失败。
+
+**实测（2027-01-02，本地 PG `qi-pg-local:5433`，stock_history 194,145 行存量、8 表从 0 起）**：
+`stock_spot 800`（history 最新 K 线回填，`source=history_latest`）、`northbound_flow 2264`、`sector_flow 90`、`fund_flow 120`、
+`margin_trading 43`（含反推偿还额）、`market_breadth 1`（由真实 spot 计算 279 涨/497 跌）、`macro_indices 60`、`macro_snapshot 1`；
+`data_meta` 10 表全部刷新（真实 source + last_updated）。QVeris 兜底在 total_mv 全 NULL 时 `nlargest` 崩溃已修（回退 head）。
+
+**边界**：`stock_spot` 依赖东财全量行情或 history 回填，东财被封且无 history 时为空；上交所两融只覆盖沪市；北向 2024-08-19 后交易所不再披露当日净买额（数据到 2024-08-16 为止，属数据源事实非缺陷）。测试：`tests/test_refresh_frames_unit.py`（26）+ `test_pg_repository_integration.py::test_qi_dl060_multisource_column_maps_and_date_norm_on_pg`（真实 PG）。
+
 ## 备注
 - 改 `02_migrate.py` 的 `TABLES` 后须重跑 `python gen_verify.py` 再生成 `03_verify.sql`；`04_reconcile.py` 与 02 共用同一份转换/去重代码。
 - `05_guard_selfcheck.py` 须在 02 之后运行（用例读取迁移数据），依赖 numpy/pandas/sqlalchemy/psycopg_pool 模拟应用侧行为（G1–G5）。

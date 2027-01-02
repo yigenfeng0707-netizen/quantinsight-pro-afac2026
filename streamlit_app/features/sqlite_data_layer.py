@@ -595,11 +595,11 @@ class QIDataDB:
             df: 包含 akshare stock_zh_a_spot_em 原始列的 DataFrame
             source: data_meta 来源标签（默认 akshare；eastmoney_direct 传 eastmoney / baostock）
         """
-        self._market.upsert_stock_spot(df, source=source)
+        return self._market.upsert_stock_spot(df, source=source)
 
     def upsert_stock_spot_rows(self, df: pd.DataFrame, source: str = "qveris"):
         """按行 upsert 实时行情 (不清空全表), 供 QVeris 等重点标的增量更新（门面 → ``MarketDataRepository``）"""
-        self._market.upsert_stock_spot_rows(df, source)
+        return self._market.upsert_stock_spot_rows(df, source)
 
     def upsert_stock_history(self, code: str, df: pd.DataFrame):
         """写入个股历史行情（A7：executemany 真正 upsert，COALESCE 不擦旧值；门面 → ``MarketDataRepository``）
@@ -608,11 +608,11 @@ class QIDataDB:
             code: 股票代码
             df: 包含 OHLCV 数据的 DataFrame
         """
-        self._market.upsert_stock_history(code, df)
+        return self._market.upsert_stock_history(code, df)
 
     def upsert_stock_profile(self, code: str, data_json: str):
         """写入/更新个股基本信息（门面 → ``FundamentalsRepository.upsert_profile``；失败抛出）"""
-        self._fundamentals.upsert_profile(code, data_json)
+        return self._fundamentals.upsert_profile(code, data_json)
 
     # ==================================================================
     # 财务指标（语义层 financials 绑定表）
@@ -658,7 +658,7 @@ class QIDataDB:
         Args:
             rows: [{code, period, metric_key, value, unit?, source?}, ...]
         """
-        self._fundamentals.upsert_financials(rows)
+        return self._fundamentals.upsert_financials(rows)
 
     def get_financials(
         self, code: str, metric_keys: Optional[list[str]] = None, limit: int = 8
@@ -678,7 +678,7 @@ class QIDataDB:
         Args:
             df: 包含北向资金数据的 DataFrame
         """
-        self._market.upsert_northbound_flow(df)
+        return self._market.upsert_northbound_flow(df)
 
     def upsert_sector_flow(self, df: pd.DataFrame):
         """替换今日板块资金流数据（A6 同事务；门面 → ``MarketDataRepository``）
@@ -686,7 +686,7 @@ class QIDataDB:
         Args:
             df: 包含板块资金流数据的 DataFrame
         """
-        self._market.upsert_sector_flow(df)
+        return self._market.upsert_sector_flow(df)
 
     def upsert_fund_flow(self, data: dict):
         """写入/更新资金流向数据（门面 → ``MarketDataRepository``）
@@ -694,7 +694,7 @@ class QIDataDB:
         Args:
             data: {date: {main_flow, retail_flow, north_flow}, ...}
         """
-        self._market.upsert_fund_flow(data)
+        return self._market.upsert_fund_flow(data)
 
     def upsert_margin_trading(self, df: pd.DataFrame):
         """写入融资融券数据（``ON CONFLICT(date)`` 覆盖；门面 → ``MarketDataRepository``）
@@ -702,19 +702,19 @@ class QIDataDB:
         Args:
             df: 包含融资融券数据的 DataFrame
         """
-        self._market.upsert_margin_trading(df)
+        return self._market.upsert_margin_trading(df)
 
     def upsert_concept_board(self, df: pd.DataFrame, source: str = "akshare"):
         """替换今日概念板块数据（A6 同事务；门面 → ``MarketDataRepository``）"""
-        self._market.upsert_concept_board(df, source)
+        return self._market.upsert_concept_board(df, source)
 
     def upsert_market_breadth(self, stats: dict, source: str = "computed"):
         """写入/更新当日市场宽度统计（门面 → ``MarketDataRepository``）"""
-        self._market.upsert_market_breadth(stats, source)
+        return self._market.upsert_market_breadth(stats, source)
 
     def upsert_macro_snapshot(self, data: dict, source: str = "akshare"):
         """写入宏观快照 JSON（门面 → ``MarketDataRepository``）"""
-        self._market.upsert_macro_snapshot(data, source)
+        return self._market.upsert_macro_snapshot(data, source)
 
     def upsert_macro_indices(self, data: dict):
         """写入/更新宏观指数数据（V3.11；门面 → ``MarketDataRepository``）
@@ -722,7 +722,7 @@ class QIDataDB:
         Args:
             data: {indicator_name: {date: value, ...}, ...} 或 {date: {indicator_name: value, ...}, ...}
         """
-        self._market.upsert_macro_indices(data)
+        return self._market.upsert_macro_indices(data)
 
 
 # ============================================================================

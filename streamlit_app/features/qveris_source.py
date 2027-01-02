@@ -559,8 +559,13 @@ def refresh_spot_to_sqlite(codes: Optional[List[str]] = None, top_n: int = 50) -
             # 默认自选: 大赛 Demo 常用标的
             codes = ["600519", "300750", "601318", "000001", "600036"]
         else:
-            sort_col = "total_mv" if "total_mv" in spot.columns else "code"
-            codes = spot.nlargest(top_n, sort_col)["code"].astype(str).tolist()
+            # 排序列必须数值化：history 回填的 stock_spot 无 total_mv（全 NULL → object dtype），
+            # nlargest 对 object 列（含 code 字符串）直接 TypeError（QI-DL-060 run3 实测）
+            mv = pd.to_numeric(spot["total_mv"], errors="coerce") if "total_mv" in spot.columns else None
+            if mv is not None and mv.notna().any():
+                codes = spot.assign(_sort_mv=mv).nlargest(top_n, "_sort_mv")["code"].astype(str).tolist()
+            else:
+                codes = spot["code"].astype(str).head(top_n).tolist()
 
     df = fetch_realtime_batch(codes)
     if df.empty:
