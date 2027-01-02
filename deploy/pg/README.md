@@ -174,7 +174,7 @@ gh run list --workflow=studio-pg-switch.yml --limit 3
 - 慢查询：`state='active' AND clock_timestamp()-query_start > QI_SLOW_MS`（默认 1000ms）计数 + Top5（pid/state/dur_ms/query 截断 120 字符、空白折叠）；
 - 信号：`SIGTERM/SIGINT` 时发 `{"final":true,"samples":N,"peaks":{...},"within_budget":..,"uptime_s":..}` 后退出；任何采集失败只进 `errors`（fail-open），绝不阻断应用。
 
-**`pg_shadow_diff.py`（QI-DL-052 / DoD 6：双读 diff）** — entrypoint 在 `pg_bootstrap.py --start` 之后、streamlit 启动之前跑一次（PG 为静止状态）：用 QI-DL-038 `db.shadow.ShadowReadRepository` + `db.shim.apply_frame_shim` 对 `qi_data` 15 表做 SQLite 副本 vs PG 全量双读（行数/列序/dtype/行多重集/规范化哈希，浮点容差 1e-9；`predictions_log` 按 D4 `MIN(id)` 去重口径对齐），输出 `[shadow] {"ok":true,"tables":15,"diffs":0,"rows":{...},"elapsed_ms":..}`，`ok=false` 退出码 1 但不阻断启动。
+**`pg_shadow_diff.py`（QI-DL-052 / DoD 6：双读 diff）** — entrypoint 在 `pg_bootstrap.py --start` 之后**后台**跑一次（PG 为静止状态，与探针/Streamlit 启动并行，不拖慢启动；2 vCPU 上全量 15 表比对约 70s，2027-01-02 线上实测 71.4s）：用 QI-DL-038 `db.shadow.ShadowReadRepository` + `db.shim.apply_frame_shim` 对 `qi_data` 15 表做 SQLite 副本 vs PG 全量双读（行数/列序/dtype/行多重集/规范化哈希，浮点容差 1e-9；`predictions_log` 按 D4 `MIN(id)` 去重口径对齐），输出 `[shadow] {"ok":true,"tables":15,"diffs":0,"rows":{...},"elapsed_ms":..}`，`ok=false` 退出码 1 但不阻断启动。数据访问/比对逻辑在 `streamlit_app/db/shadow_diff.py`（G8 边界），脚本只做参数解析与日志。
 
 **开关工作流验收**：`studio-pg-switch.yml` 的 Verify 步把 `[shadow]`/`[mon]` 行一并打印；`[mon]` 采样缺失只告警、`within_budget=false` 判失败；`[shadow] ok=false` 只告警（PG 为系统记录，与本地 SQLite 副本出现差异可能是 PG 期间写入所致）。单测：`tests/test_pg_observe_unit.py`（合成输入 + CLI + 真实 PG 集成，入 `db-gates.yml`）。
 

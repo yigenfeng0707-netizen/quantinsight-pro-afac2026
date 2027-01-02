@@ -59,9 +59,10 @@ if [ "${QI_DB_BACKEND:-sqlite}" = "postgres" ]; then
     echo "[entrypoint] FATAL: PostgreSQL 启动/快照还原/首次迁移失败（详见上方 [pg] 日志）。" >&2
     exit 1
   fi
-  # 线上影子比对（QI-DL-052 / DoD 6）：PG 启动/还原完成、Streamlit 启动前的静止状态，
-  # 与本地 SQLite 副本逐表双读 15 表（db.shadow 同口径），输出 [shadow] 单行 JSON；只读、不阻断启动。
-  "$PY" scripts/pg_shadow_diff.py || echo "[entrypoint] 影子比对未通过（见 [shadow] 日志；不阻断启动）"
+  # 线上影子比对（QI-DL-052 / DoD 6）：PG 启动/还原完成后的静止状态，与本地 SQLite 副本逐表双读 15 表
+  # （db.shadow 同口径），输出 [shadow] 单行 JSON；只读、不阻断启动。放后台执行：全量比对在 2 vCPU 上
+  # 约 70s（2027-01-02 线上实测 71.4s），不得拖慢 Streamlit 启动（与探针/启动并行）。
+  ( "$PY" scripts/pg_shadow_diff.py || echo "[entrypoint] 影子比对未通过（见 [shadow] 日志；不阻断启动）" ) &
   "$PY" scripts/pg_bootstrap.py --watch &
   PGWATCH_PID=$!
 fi
