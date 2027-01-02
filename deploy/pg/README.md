@@ -17,6 +17,7 @@ TodoList V1.1：QI-DL-030（本地 PG + 5 角色 + selfcheck 45/45）、QI-DL-03
 | `gen_verify.py` → `03_verify.sql` | 由 02 的表规格生成 PG 侧校验：§1 行数 §2 逐列 count/null/min/max/sum §3 不变量 §4 data_meta | psql |
 | `04_reconcile.py` | SQLite↔PG 逐行逐位对账（float64 按二进制位）+ 金标接地值；`RESULT: PASS` 才算过 | 同 02 |
 | `05_guard_selfcheck.py` | 45 条用例：A 只读角色 / B 应用角色 / C ETL / D 属主 vs append-only·FK / E 类型 / F 连接池 / G pandas | 四个角色各一连接 |
+| `pg_export_users.py`（+ `tests/test_pg_export_users_unit.py`） | 回滚回灌：把 PG `auth` 五表（users / login_history / usage_log / activation_codes / registration_attempts）导回 SQLite `users.db`（覆盖写 + 重置 sqlite_sequence + 先备份 `.bak-<UTC>` + 行数复核；与 02 互为逆向，`04_reconcile` 可逐位对账）。见下节「回滚回灌」（QI-DL-053 遗留） | `qi_app`（auth 五表 SELECT）或管理员 |
 | `backup.sh`（+ `scripts/install_pg_backup_task.ps1`） | 本地每日备份：`pg_dump -Fc` → `_archive/backups/pg/`，保留 30 份，带 sha256 manifest；计划任务每日 03:30（QI-DL-044，见下节） | `postgres`（容器内 unix socket） |
 | `examples/migrate_manifest_20270101_local.json` | 上次实测 manifest 样例：各表行数、去重数、`identity_next` | — |
 
@@ -141,7 +142,7 @@ gh run list --workflow=studio-pg-switch.yml --limit 3
 ```
 
 **回滚 runbook（目标 ≤30 分钟）**
-1. 回滚前先导出 PG 期间新增/修改的用户：`pg_export_users.py` 尚未入库（QI-DL-053 遗留项）；未导出直接切回时，PG 期间新注册的账号会留在 PG 快照里而不会出现在 SQLite 的 `users.db`（SQLite 侧保留切换前快照）。当前线上无新注册写入时可跳过。
+1. 回滚前先导出 PG 期间新增/修改的用户：`deploy/pg/pg_export_users.py`（见下节「回滚回灌」）把 PG `auth` 五表写回 SQLite `users.db`；不导出直接切回时，PG 期间新注册的账号会留在 PG 快照里而不会出现在 SQLite 的 `users.db`（SQLite 侧保留切换前快照）。注意：容器内 PG 方案下容器无远程 shell，本脚本可在本地 / CI / 能连到 PG 的环境运行（本地 PG、快照还原出的 PG、未来外部宿主）；线上仅当 PG 期间无新注册写入时可跳过本步直接 `disable`。
 2. `gh workflow run studio-pg-switch.yml -f action=disable`，等 run 绿色（重建 + 验收，镜像层缓存命中时数分钟；冷构建约 16–18 分钟）。
 3. 验收：`curl -A "Mozilla/5.0" https://gsym236998-quantinsight-pro.ms.show/_stcore/health` → `200 ok`；首页 200；容器日志无 `[pg]` 行；`/mnt/workspace/qi/snap/pg/qi.dump` 保留（PG 快照不删，便于再次 `enable` 直接还原）。
 4. 再次启用：`gh workflow run studio-pg-switch.yml -f action=enable` → 日志应出现 `还原 PG 快照 … 快照还原核对通过 … start done backend=postgres restored=True`（证明快照跨重建持久）。
@@ -154,6 +155,26 @@ gh run list --workflow=studio-pg-switch.yml --limit 3
 - 线上现状：`QI_DB_BACKEND=postgres`（容器内 PG 17），`/mnt/workspace/qi/snap/pg/qi.dump` + manifest 随 60s 周期/脏写更新；回滚随时可 `action=disable`。实证：`OPC参赛方案/QI-DL-053_线上切换与回滚演练_实证_2027-01-02.json`。
 
 **边界**：单容器双进程（PG + Streamlit），pod 重建时同时重启 PG，RPO ≈ 最多 1 个周期（默认 60s 周期 + 5s 脏写检测 + SIGTERM 末次快照）；PGDATA 只在容器本地盘，`/mnt/workspace` 只放单文件 dump + manifest；`QI_AUDIT_SINK` 仍为默认 `sqlite`（审计落 `audit.db`，随 SQLite 快照持久），需要审计入库时再切 `pg`；容器内 PG 仅回环监听、无 TLS，连接不跨 pod；`deploy-modelscope.yml` 的变量同步只管理 `QI_PERSIST/QI_SNAP_*`，不会覆盖 `QI_DB_BACKEND`。
+
+## 回滚回灌：pg_export_users.py（QI-DL-053 遗留，2027-01-02）
+
+**用途**：线上切到 PG 后若需回滚 SQLite，把 PG 里 PG 期间新注册/改密/登录/用量等 `auth` 五表写回 `users.db`，使回滚后这些用户仍然可用。与 `02_migrate.py` 互为逆向（转换逐列对齐：bigint→int、boolean→0/1、timestamptz→Asia/Shanghai 本地串（整秒 `YYYY-MM-DD HH:MM:SS`，含微秒 `YYYY-MM-DDTHH:MM:SS.ffffff`）、jsonb→JSON 文本），导出结果可被 `04_reconcile.py` 逐位对账。
+
+**行为**：① 目标 `users.db` 存在时先用 SQLite 在线 backup API 备份为 `<users.db>.bak-<UTC>`（`--no-backup` 可关）；② 目标不存在时按 `auth/database.py` 同一份 DDL 建表；③ 单事务：按 FK 逆序 DELETE 五表 → 父先子后 INSERT → `sqlite_sequence` 重置到 `max(id)`（空表删序列行）；④ 导出后复核 SQLite 行数 == PG 行数，不等则退出码 2；DSN/口令在错误消息里脱敏，不打印。
+
+```bash
+# 本地 / 可连到 PG 的环境（qi_app 角色即可，也可传管理员 DSN；默认目标 streamlit_app/data/users.db）
+python deploy/pg/pg_export_users.py --pg-dsn "postgresql://qi_app:<口令>@127.0.0.1:5433/qi" --users-db streamlit_app/data/users.db
+# 输出一行 JSON：{"ok": true, "tables": {"users": {"pg": 9, "sqlite": 9}, ...}, "users_db": "...", "backup": "...bak-20270102T...Z"}
+```
+
+**实测（2027-01-02，一次性 PG 17.12 容器 `qi-pg-export-drill`：`01_schema.sql` → `02_migrate.py` 199,857 行 → 导出 → 对账）**
+- 导出（qi_app DSN）：`users 9 / login_history 68 / usage_log 139 / activation_codes 0 / registration_attempts 2`，`ok=true`，首次自动备份 `.bak-<UTC>`；
+- `04_reconcile.py --qi streamlit_app/data/qi_data.db --users <导出后的 users.db> --pg-admin-dsn ...` → `RESULT: PASS — all tables bit-identical`（含 `auth.users/login_history/usage_log/activation_codes/registration_attempts` 五表逐行逐位相同、`ts`/`bool`/`jsonb` 反向格式全部兼容 `02_migrate.load_table`）；
+- 模拟 PG 期间新注册：PG 插入 `pg_period_user`（id=10）+ 一条 login_history → 再导出 → SQLite 出现该用户（`users=10, login_history=69`）、其登录行 1 条；回滚后 SQLite 继续注册新用户拿到 `id=11`、`sqlite_sequence=11`（AUTOINCREMENT 接续正确）。
+- 单测/集成：`tests/test_pg_export_users_unit.py`（6 单测 + 1 PG 集成，本地 7 passed；已入 `db-gates.yml` pg-migration 列表与 paths）。
+
+**边界**：容器内 PG 方案下容器无远程 shell，线上回滚若 PG 期间有新用户写入无法在容器内执行本脚本（只能 `disable` 切回切换前 SQLite 快照；新用户留在 PG 快照 `/mnt/workspace/qi/snap/pg/qi.dump`，再次 `enable` 可恢复）；本地 PG / CI / 快照还原出的 PG / 未来 RDS 均可直接运行。导出只覆盖 `auth` 五表（`qi_data` 业务表由 02/04 体系负责，不在回滚回灌范围）。
 
 ## 备注
 - 改 `02_migrate.py` 的 `TABLES` 后须重跑 `python gen_verify.py` 再生成 `03_verify.sql`；`04_reconcile.py` 与 02 共用同一份转换/去重代码。

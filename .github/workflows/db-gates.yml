@@ -19,6 +19,7 @@ on:
       - 'streamlit_app/tests/test_pg_grounding_integration.py'
       - 'streamlit_app/tests/test_pg_concurrency_integration.py'
       - 'streamlit_app/tests/test_pg_sql_runner_integration.py'
+      - 'streamlit_app/tests/test_pg_export_users_unit.py'
       - 'streamlit_app/data_agent/**'
       - 'streamlit_app/tests/test_app_smoke.py'
       - 'streamlit_app/data/qi_data.db'
@@ -37,6 +38,7 @@ on:
       - 'streamlit_app/tests/test_pg_grounding_integration.py'
       - 'streamlit_app/tests/test_pg_concurrency_integration.py'
       - 'streamlit_app/tests/test_pg_sql_runner_integration.py'
+      - 'streamlit_app/tests/test_pg_export_users_unit.py'
       - 'streamlit_app/data_agent/**'
       - 'streamlit_app/tests/test_app_smoke.py'
       - 'streamlit_app/data/qi_data.db'
@@ -123,6 +125,7 @@ jobs:
             tests/test_pg_pool_integration.py tests/test_pg_audit_integration.py \
             tests/test_pg_users_integration.py tests/test_pg_grounding_integration.py \
             tests/test_pg_sql_runner_integration.py \
+            tests/test_pg_export_users_unit.py \
             -q -p no:cacheprovider --tb=short
 
       - name: Upload logs
