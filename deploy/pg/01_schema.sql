@@ -356,6 +356,147 @@ CREATE TABLE IF NOT EXISTS app_state.documents (
     PRIMARY KEY (namespace, doc_id)
 );
 
+-- ----------------------------------------------------------------------------
+-- 3.9 注释 / 表卡元数据（QI-DL-063）：COMMENT 是表卡的权威来源——
+--     deploy/pg/06_table_cards.py 从 information_schema + pg_description 读出这些注释，
+--     与约束/索引/data_meta/血缘映射一起生成 Data 域表卡（对接 06 号 QI-DA-007）。
+--     COMMENT 天然幂等（重复执行覆盖）；新增列必须同步补 COMMENT（06 的 --check 会拦）。
+-- ----------------------------------------------------------------------------
+COMMENT ON SCHEMA qi_data  IS '业务数据域：行情/资金/宏观/板块/财务/模型/治理（qi_owner 属主，qi_app 读写，qi_dataagent_ro 只读）';
+COMMENT ON SCHEMA auth     IS '账号与安全域：用户/登录历史/用量/激活码/注册尝试';
+COMMENT ON SCHEMA audit    IS '审计域（append-only）：DataAgent 问答审计 audit_log + 通用事件审计 event_log';
+COMMENT ON SCHEMA app_state IS '运行期应用状态域：orders/tasks/alerts 等 JSON 文档';
+
+-- ===== qi_data：行情 =====
+COMMENT ON TABLE qi_data.stock_history IS 'A股日线行情（列序严格镜像源表；PK(code,date)；特征工程全表扫走 parquet 缓存/PG scan_history，勿逐码查询）';
+COMMENT ON COLUMN qi_data.stock_history.code IS '6 位证券代码（text 保留前导零，禁止 integer 化）';
+COMMENT ON COLUMN qi_data.stock_history.date IS '交易日（date）';
+COMMENT ON COLUMN qi_data.stock_history.open IS '开盘价（元）';
+COMMENT ON COLUMN qi_data.stock_history.close IS '收盘价（元）';
+COMMENT ON COLUMN qi_data.stock_history.high IS '最高价（元）';
+COMMENT ON COLUMN qi_data.stock_history.low IS '最低价（元）';
+COMMENT ON COLUMN qi_data.stock_history.volume IS '成交量（手，整数值 bigint）';
+COMMENT ON COLUMN qi_data.stock_history.amount IS '成交额（元）';
+COMMENT ON COLUMN qi_data.stock_history.pct_change IS '涨跌幅（%，百分数单位与源一致）';
+COMMENT ON COLUMN qi_data.stock_history.turnover IS '换手率（%）';
+
+COMMENT ON TABLE qi_data.stock_spot IS 'A股实时快照（每交易日收盘刷新；spot 缺失时由 stock_history 尾行回填兜底）';
+COMMENT ON COLUMN qi_data.stock_spot.code IS '6 位证券代码';
+COMMENT ON COLUMN qi_data.stock_spot.name IS '证券简称';
+COMMENT ON COLUMN qi_data.stock_spot.latest_price IS '最新价（元）';
+COMMENT ON COLUMN qi_data.stock_spot.change_pct IS '当日涨跌幅（%）';
+COMMENT ON COLUMN qi_data.stock_spot.pe_ttm IS '市盈率 TTM';
+COMMENT ON COLUMN qi_data.stock_spot.pb IS '市净率';
+COMMENT ON COLUMN qi_data.stock_spot.total_mv IS '总市值（元）';
+COMMENT ON COLUMN qi_data.stock_spot.turnover_rate IS '换手率（%）';
+COMMENT ON COLUMN qi_data.stock_spot.amount IS '成交额（元）';
+COMMENT ON COLUMN qi_data.stock_spot.change_pct_60d IS '60 日涨跌幅（%）';
+COMMENT ON COLUMN qi_data.stock_spot.updated_at IS '快照时间';
+
+COMMENT ON TABLE qi_data.stock_profile IS '个股展示型资料文档（json 保留键序，jsonb 会打乱渲染顺序）';
+COMMENT ON COLUMN qi_data.stock_profile.code IS '6 位证券代码';
+COMMENT ON COLUMN qi_data.stock_profile.data_json IS '资料 JSON（展示型文档，逐字保留键序）';
+COMMENT ON COLUMN qi_data.stock_profile.updated_at IS '更新时间';
+
+-- ===== qi_data：资金 / 宏观 / 板块 =====
+COMMENT ON TABLE qi_data.northbound_flow IS '北向资金（沪/深股通成交净买额按日合成；ON CONFLICT DO NOTHING 追加语义，qi_app 无 DELETE 权限；2024-08-16 起披露口径变化，净买额止于该日）';
+COMMENT ON COLUMN qi_data.northbound_flow.date IS '披露日期';
+COMMENT ON COLUMN qi_data.northbound_flow.net_flow IS '北向净流入合计（元）';
+COMMENT ON COLUMN qi_data.northbound_flow.sh_flow IS '沪股通净流入（元）';
+COMMENT ON COLUMN qi_data.northbound_flow.sz_flow IS '深股通净流入（元）';
+
+COMMENT ON TABLE qi_data.sector_flow IS '行业板块资金流（东财→同花顺 stock_fund_flow_industry→stock_sector_spot 三级兜底链；先删后写）';
+COMMENT ON COLUMN qi_data.sector_flow.id IS '自增主键（IDENTITY）';
+COMMENT ON COLUMN qi_data.sector_flow.date IS '交易日';
+COMMENT ON COLUMN qi_data.sector_flow.sector_name IS '板块名称（中文，来自源；列映射见 repo 层）';
+COMMENT ON COLUMN qi_data.sector_flow.change_pct IS '板块涨跌幅（%）';
+COMMENT ON COLUMN qi_data.sector_flow.net_flow IS '板块主力净流入（元）';
+COMMENT ON COLUMN qi_data.sector_flow.lead_stock IS '领涨股';
+
+COMMENT ON TABLE qi_data.macro_indices IS '宏观指标时间序列（长表：一行=一个指标×一日；UNIQUE(date,indicator_name) 支撑 ON CONFLICT）';
+COMMENT ON COLUMN qi_data.macro_indices.id IS '自增主键（IDENTITY）';
+COMMENT ON COLUMN qi_data.macro_indices.date IS '指标日期';
+COMMENT ON COLUMN qi_data.macro_indices.indicator_name IS '指标名（中文，与 akshare 宏观 bundle 同名）';
+COMMENT ON COLUMN qi_data.macro_indices.value IS '指标值（未发布的今值落 NULL）';
+
+COMMENT ON TABLE qi_data.fund_flow IS '大盘资金流（主力/中单+小单/北向按日；列名构造见 refresh_frames.build_fund_flow_dict，源前 5 列是指数价格须按列名取）';
+COMMENT ON COLUMN qi_data.fund_flow.date IS '交易日';
+COMMENT ON COLUMN qi_data.fund_flow.main_flow IS '主力净流入（元）';
+COMMENT ON COLUMN qi_data.fund_flow.retail_flow IS '中小单净流入合计（元）';
+COMMENT ON COLUMN qi_data.fund_flow.north_flow IS '北向净流入（元；未合成时 NULL）';
+
+COMMENT ON TABLE qi_data.margin_trading IS '沪深两融余额（融资偿还额由余额差反推：昨余额+买入-今余额，源 SSE 无偿还额列）';
+COMMENT ON COLUMN qi_data.margin_trading.date IS '信用交易日期（源 YYYYMMDD 已归一）';
+COMMENT ON COLUMN qi_data.margin_trading.buy_amount IS '融资买入额（元）';
+COMMENT ON COLUMN qi_data.margin_trading.sell_amount IS '融资偿还额（元，反推）';
+COMMENT ON COLUMN qi_data.margin_trading.balance IS '融资融券余额（元）';
+
+COMMENT ON TABLE qi_data.concept_board IS '概念板块资金流（先删后写）';
+COMMENT ON COLUMN qi_data.concept_board.id IS '自增主键（IDENTITY）';
+COMMENT ON COLUMN qi_data.concept_board.date IS '交易日';
+COMMENT ON COLUMN qi_data.concept_board.board_name IS '概念板块名称';
+COMMENT ON COLUMN qi_data.concept_board.change_pct IS '板块涨跌幅（%）';
+COMMENT ON COLUMN qi_data.concept_board.net_flow IS '板块主力净流入（元）';
+COMMENT ON COLUMN qi_data.concept_board.lead_stock IS '领涨股';
+
+COMMENT ON TABLE qi_data.market_breadth IS '市场宽度（涨跌家数/涨跌停，由 stock_spot 真实计算，非外部源）';
+COMMENT ON COLUMN qi_data.market_breadth.date IS '交易日';
+COMMENT ON COLUMN qi_data.market_breadth.limit_up IS '涨停家数';
+COMMENT ON COLUMN qi_data.market_breadth.limit_down IS '跌停家数';
+COMMENT ON COLUMN qi_data.market_breadth.up_count IS '上涨家数';
+COMMENT ON COLUMN qi_data.market_breadth.down_count IS '下跌家数';
+COMMENT ON COLUMN qi_data.market_breadth.flat_count IS '平盘家数';
+COMMENT ON COLUMN qi_data.market_breadth.total IS '合计家数';
+
+COMMENT ON TABLE qi_data.macro_snapshot IS '宏观指标当日全量快照（json 保留键序；akshare 宏观未发布值为 NaN，写库前递归转 NULL）';
+COMMENT ON COLUMN qi_data.macro_snapshot.date IS '快照日期';
+COMMENT ON COLUMN qi_data.macro_snapshot.data_json IS '快照 JSON（展示型文档）';
+COMMENT ON COLUMN qi_data.macro_snapshot.updated_at IS '更新时间';
+
+-- ===== qi_data：财务 / 模型 / 治理 =====
+COMMENT ON TABLE qi_data.financials IS '财务指标长表（PK(code,period,metric_key)；特征工程按披露时点 90 天滞后对齐防前视）';
+COMMENT ON COLUMN qi_data.financials.code IS '6 位证券代码';
+COMMENT ON COLUMN qi_data.financials.period IS '报告期（date，如 2024-12-31）';
+COMMENT ON COLUMN qi_data.financials.metric_key IS '指标键（revenue/net_profit_parent/gross_margin 等，与源 abstract 同名小写）';
+COMMENT ON COLUMN qi_data.financials.value IS '指标值（13 位有效数字(元)+6dp(%) 混合：float8 与源 REAL 逐位一致）';
+COMMENT ON COLUMN qi_data.financials.unit IS '单位（默认 元）';
+COMMENT ON COLUMN qi_data.financials.source IS '来源（默认 akshare.stock_financial_abstract）';
+COMMENT ON COLUMN qi_data.financials.updated_at IS '更新时间';
+
+COMMENT ON TABLE qi_data.quality_log IS '数据质量门禁结论（PASS/WARN/FAIL + 明细 jsonb；append 增量）';
+COMMENT ON COLUMN qi_data.quality_log.id IS '自增主键（IDENTITY）';
+COMMENT ON COLUMN qi_data.quality_log.ts IS '质检时间';
+COMMENT ON COLUMN qi_data.quality_log.overall IS '总体结论（PASS/WARN/FAIL）';
+COMMENT ON COLUMN qi_data.quality_log.details_json IS '逐项明细（jsonb）';
+
+COMMENT ON TABLE qi_data.predictions_log IS '模型预测流水（UNIQUE(model_id,asof_date,code) 幂等键：重复渲染不翻倍；曾遭越权删除 ~16 万行，qi_app 无 DELETE 权限）';
+COMMENT ON COLUMN qi_data.predictions_log.id IS '自增主键（IDENTITY）';
+COMMENT ON COLUMN qi_data.predictions_log.ts IS '写入时间';
+COMMENT ON COLUMN qi_data.predictions_log.model_id IS '模型标识（models/ 下产物 id）';
+COMMENT ON COLUMN qi_data.predictions_log.code IS '6 位证券代码';
+COMMENT ON COLUMN qi_data.predictions_log.asof_date IS '预测基准日';
+COMMENT ON COLUMN qi_data.predictions_log.pred_20d IS '20 日前瞻预测收益（完整 float64，禁止 real/numeric(p,s)）';
+
+COMMENT ON TABLE qi_data.data_meta IS '表级刷新指纹（table_name 主键；last_updated+row_count 是 SQLite parquet 缓存命中判定与对账的依据）';
+COMMENT ON COLUMN qi_data.data_meta.table_name IS '业务表名（不带 schema 前缀）';
+COMMENT ON COLUMN qi_data.data_meta.last_updated IS '最近刷新时间';
+COMMENT ON COLUMN qi_data.data_meta.row_count IS '刷新时行数';
+COMMENT ON COLUMN qi_data.data_meta.source IS '刷新通道标识';
+
+-- ===== auth：用户与账号安全（表级） =====
+COMMENT ON TABLE auth.users IS '注册用户（只软删 is_active=false；硬删被 login_history/usage_log/audit FK RESTRICT 拦截）';
+COMMENT ON TABLE auth.login_history IS '登录历史（append-only 语义，qi_app 只 INSERT）';
+COMMENT ON TABLE auth.usage_log IS '功能使用流水（append-only 语义，qi_app 只 INSERT）';
+COMMENT ON TABLE auth.activation_codes IS '试用/激活码（唯一 code；核销记录 used_by/used_at）';
+COMMENT ON TABLE auth.registration_attempts IS '注册尝试风控流水（按 IP 限流依据）';
+
+-- ===== audit：审计（表级） =====
+COMMENT ON TABLE audit.audit_log IS 'DataAgent 问答审计（append-only：UPDATE/DELETE/TRUNCATE 被触发器拒绝；qi_audit_writer 列级 INSERT 无读权限）';
+COMMENT ON TABLE audit.event_log IS '通用 AuditEvent 审计（QI-DL-037，与 db/audit.py AuditEvent 列一一对应；append-only）';
+
+-- ===== app_state：运行期状态（表级） =====
+COMMENT ON TABLE app_state.documents IS '运行期 JSON 文档（namespace+doc_id 主键；orders/tasks/alerts 等；version 乐观并发）';
+
 RESET ROLE;
 
 -- ----------------------------------------------------------------------------
