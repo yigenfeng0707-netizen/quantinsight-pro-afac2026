@@ -245,7 +245,7 @@ python deploy/pg/06_table_cards.py --pg-admin-dsn "$QI_ADMIN_DSN" \
   `tests/test_table_cards_unit.py` 静态解析 01_schema.sql 提前挡。
 - 表卡与 schema 永不漂移：生成器只读不改，表卡读的就是活库生效的同一份 COMMENT；行数/最近刷新为生成时快照。
 - 血缘映射为静态人工维护（代码标识可追溯）；新表缺映射只 WARN 不 fail，`LINEAGE` 缺项由单测硬断言。
-- CI：`db-gates.yml` 的 pg-migration job 顺序为 **00→06**（06 断言 `RESULT: PASS — comment coverage 100%`）。
+- CI：`db-gates.yml` 的 pg-migration job 顺序为 **00→07**（06 断言 `RESULT: PASS — comment coverage 100%`，07 断言 `RESULT: PASS — metric cards lint`）。
 
 ## 口径卡编译校验（QI-DL-064，2027-01-02）
 
@@ -263,6 +263,17 @@ python deploy/pg/06_table_cards.py --pg-admin-dsn "$QI_ADMIN_DSN" \
 ```bash
 python semantic/metrics/lint_metrics.py --pg-dsn "$QI_PG_DSN"    # 退出码非 0 即门禁红
 ```
+
+## 训练管线切 PG + binary COPY（QI-DL-065，2027-01-02）
+
+训练/监控全表读路径与预测日志写入全面 PG 化：
+
+- **读侧 `streamlit_app/db/pg_copy.py`**：实现 PostgreSQL binary COPY 协议（`PGCOPY\n\xff\r\n\x00` + `flags/ext_len` + `n × (int32 len + bytes)`，`-1` 为 NULL/trailer；date = int32 距 2000-01-01 天数，timestamptz = int64 微秒，json/jsonb = 1B 版本 + UTF-8）的解析/编码与 `read_copy_frame` / `copy_rows_binary`；输出经 `apply_frame_shim(df, is_pg=True)` 收敛回 legacy shape。
+  - `stock_history` 194,146 行实测：`read_copy_frame` 与 `SELECT *` + shim **逐位一致**（列序/dtype/数值 BIT-IDENTICAL）；纯 Python 解码 2.06 s vs psycopg3 C 二进制结果协议 0.91 s，故 `scan_history` **默认保留 psycopg3 二进制结果协议**，设 `QI_PG_COPY_BINARY=1` 可切 binary COPY 作为协议级对账路径。
+  - `ml/monitor.py` 由 `get_stock_history_df` 改走 `ml.feature_store.load_history`：PG 后端走 `db.scan_history()`，SQLite 走 QI-DL-023 parquet 缓存，统一读路由。
+- **写侧 `db/repo/predictions.py`**：PG 且批量 ≥50 行走 `COPY ... FROM STDIN (FORMAT binary)` → `CREATE TEMP TABLE _qi_pred_stage ... ON COMMIT DROP` → `INSERT ... ON CONFLICT(model_id, code, asof_date) DO UPDATE SET ts=excluded.ts, pred_20d=COALESCE(...)`，单事务幂等；小批量与 SQLite 沿用 executemany，缺失唯一约束时均回退追加写并告警。`naive` 时间戳按 `Asia/Shanghai` 解释，与 `db.dialect.ts_expr` 同口径；NaN/inf 浮点编码为 SQL NULL。门面 `log_predictions_batch` 透传写入行数。
+- **训练闭环 `ml/train.py`**：新增 `--log-predictions` / `--pred-asof`，训练后对最新截面预测并按幂等键写入 `predictions_log`；metadata 增 `backend` / `predictions_logged` / `prediction_asof`。
+- **测试**：`tests/test_pg_copy_unit.py`（协议纯函数/非法流防御/类型往返）+ `tests/test_qi_dl065_training_pg.py`（真实 PG 两读路径逐位一致、COPY 幂等与 NULL COALESCE、监控路由、SQLite 回退），均纳入 `db-gates.yml` paths。
 
 ## 备注
 - 改 `02_migrate.py` 的 `TABLES` 后须重跑 `python gen_verify.py` 再生成 `03_verify.sql`；`04_reconcile.py` 与 02 共用同一份转换/去重代码。

@@ -6,7 +6,9 @@ QuantInsight Pro - ml 模型训练（walk-forward）
 用法：
   python -m ml.train                  # 默认 5 折
   python -m ml.train --folds 3        # 快速验证
-（在 streamlit_app/ 目录下运行）
+  python -m ml.train --log-predictions  # 训练后将最新截面预测幂等写入 predictions_log（QI-DL-065）
+（在 streamlit_app/ 目录下运行；PG 后端由 QI_DB_BACKEND=postgres / QI_PG_DSN 决定，
+大批量预测日志走 binary COPY → TEMP staging → ON CONFLICT 幂等写入）
 """
 
 from __future__ import annotations
@@ -81,6 +83,10 @@ def main() -> int:
     ap.add_argument("--asof", default=None, help="数据截止日（默认全部）")
     ap.add_argument("--min-ic", type=float, default=0.01,
                     help="低于该 IC 不注册（防过拟合垃圾入库）")
+    ap.add_argument("--log-predictions", action="store_true",
+                    help="训练后将最新截面预测幂等写入 predictions_log（键 model_id+asof_date+code）")
+    ap.add_argument("--pred-asof", default=None,
+                    help="预测基准日（默认特征矩阵最新日；配合 --log-predictions）")
     args = ap.parse_args()
 
     from features.sqlite_data_layer import QIDataDB
@@ -144,6 +150,24 @@ def main() -> int:
         "train_at": datetime.now().isoformat(timespec="seconds"),
         "train_seconds": round(time.time() - t0, 1),
     }
+    # QI-DL-065：训练预测幂等落库闭环（predictions_log 按 (model_id, asof_date, code) upsert；
+    # PG 大批量自动走 binary COPY → TEMP staging → ON CONFLICT）
+    n_logged = 0
+    pred_asof = args.pred_asof or str(df["date"].max())
+    if args.log_predictions:
+        snap = df[df["date"].astype(str) == pred_asof]
+        if snap.empty:
+            print(f"[warn] 预测基准日 {pred_asof} 无样本，跳过 predictions_log 落库")
+        else:
+            preds = model.predict(snap[FEATURE_COLS].fillna(0).values)
+            rows = [(str(c), str(d), float(p))
+                    for c, d, p in zip(snap["code"], snap["date"], preds)]
+            n_logged = db.log_predictions_batch(model_id, rows)
+            print(f"    predictions_log 写入 {n_logged} 行（asof={pred_asof}, "
+                  f"幂等键 model_id+asof_date+code, backend={'pg' if db.is_pg else 'sqlite'}）")
+    metadata["backend"] = "postgres" if db.is_pg else "sqlite"
+    metadata["predictions_logged"] = n_logged
+    metadata["prediction_asof"] = pred_asof if args.log_predictions else None
     (mdir / "metadata.json").write_text(
         json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     entry = register(MODELS_DIR, metadata)

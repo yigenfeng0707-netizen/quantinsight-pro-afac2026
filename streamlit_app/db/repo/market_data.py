@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from datetime import datetime, timedelta
 from typing import Optional
@@ -333,10 +334,19 @@ class MarketDataRepository(Repository):
 
         QI-DL-061 内容寻址特征层的读路径：与 ``get_stock_history_df``（SQLite parquet 缓存路径）
         的列序/行序/dtype 语义一致（shim 后 ``date`` 为 str）。空表 → ``None``。
+
+        QI-DL-065：PG 后端默认走 psycopg3 二进制结果协议（C 实现，19 万行 ~0.9s）；
+        设 ``QI_PG_COPY_BINARY=1`` 可切换为 PostgreSQL ``COPY ... (FORMAT binary)``
+        协议帧加载（协议级对账路径，逐位一致；纯 Python 解码实测 ~2.1s）。
         """
+        sql = "SELECT * FROM stock_history ORDER BY code, date"
         try:
             with self.read() as conn:
-                df = _read_df(conn, "SELECT * FROM stock_history ORDER BY code, date", is_pg=self.is_pg)
+                if self.is_pg and os.environ.get("QI_PG_COPY_BINARY", "").strip() in ("1", "true", "yes"):
+                    from db.pg_copy import read_copy_frame
+                    df = read_copy_frame(conn, sql)
+                else:
+                    df = _read_df(conn, sql, is_pg=self.is_pg)
         except Exception as e:
             logger.warning("scan_history 失败: %s", e)
             return None

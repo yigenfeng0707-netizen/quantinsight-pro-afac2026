@@ -55,13 +55,50 @@ def has_unique_index(conn, *, is_pg: bool = False) -> bool:
     return conn.execute(text(sql), {"name": name}).first() is not None
 
 
+# QI-DL-065：PG 写侧 binary COPY 契约（TEMP staging → INSERT ... ON CONFLICT 幂等）
+_COPY_COLS = ("ts", "model_id", "code", "asof_date", "pred_20d")
+_COPY_KINDS = ("timestamptz", "text", "text", "date", "float8")
+_COPY_MIN_ROWS = 50   # 小于此行数走 executemany，避免 TEMP 表开销
+
+
 class PredictionsRepository(Repository):
 
+    def _log_batch_copy_pg(self, payload: list[dict], ts) -> None:
+        """PG binary COPY → TEMP staging → 幂等 UPSERT（单事务）。
+
+        同样以 ``(model_id, code, asof_date)`` 为幂等键；``COALESCE`` 保住旧值
+        不因新批次的 NULL 擦掉已有预测。事务退出 TEMP 表自动 DROP（ON COMMIT DROP）。
+        """
+        from db.pg_copy import copy_rows_binary
+        with self.write() as conn:
+            conn.exec_driver_sql(
+                "CREATE TEMP TABLE _qi_pred_stage ("
+                "ts timestamptz, model_id text, code text, asof_date date, pred_20d double precision) "
+                "ON COMMIT DROP")
+            rows = [(ts, p["model_id"], p["code"], p["asof_date"], p["pred_20d"])
+                    for p in payload]
+            copy_rows_binary(conn, "_qi_pred_stage", list(_COPY_COLS), list(_COPY_KINDS), rows)
+            if not has_unique_index(conn, is_pg=True):
+                logger.warning("predictions_log 缺少唯一约束 %s（A3 迁移被中止），COPY 回退追加写入 %d 行",
+                               PREDLOG_PG_CONSTRAINT, len(payload))
+                conn.exec_driver_sql(
+                    "INSERT INTO predictions_log (ts, model_id, code, asof_date, pred_20d) "
+                    "SELECT ts, model_id, code, asof_date, pred_20d FROM _qi_pred_stage")
+            else:
+                conn.exec_driver_sql(
+                    "INSERT INTO predictions_log (ts, model_id, code, asof_date, pred_20d) "
+                    "SELECT ts, model_id, code, asof_date, pred_20d FROM _qi_pred_stage "
+                    "ON CONFLICT(model_id, code, asof_date) DO UPDATE SET "
+                    "ts=excluded.ts, "
+                    "pred_20d=COALESCE(excluded.pred_20d, predictions_log.pred_20d)")
+
     def log_batch(self, model_id: str, rows: list, *, now: Optional[str] = None) -> int:
-        """批量落预测（A3：单事务 executemany upsert，``ON CONFLICT(model_id, code, asof_date) DO UPDATE``）。
+        """批量落预测（A3：单事务 upsert，``ON CONFLICT(model_id, code, asof_date) DO UPDATE``）。
 
         docstring 原本就承诺"同 model+code+asof 覆盖"，历史实现却是裸 INSERT（每次渲染追加 800–3200 行）。
-        索引缺失时回退追加写并告警。异常只记日志不抛（门面 ``QIDataDB.log_predictions`` 的历史契约）。返回尝试写入的行数。
+        QI-DL-065：PG 后端大批量（>=50 行）走 binary COPY → TEMP staging → 同一幂等 UPSERT；
+        小批量与 SQLite 沿用 executemany。索引缺失时回退追加写并告警。
+        异常只记日志不抛（门面 ``QIDataDB.log_predictions`` 的历史契约）。返回尝试写入的行数。
         """
         if not rows:
             return 0
@@ -69,13 +106,18 @@ class PredictionsRepository(Repository):
         payload = [{"ts": ts, "model_id": model_id, "code": c, "asof_date": d, "pred_20d": p}
                    for c, d, p in rows]
         try:
-            with self.write() as conn:
-                if has_unique_index(conn, is_pg=self.is_pg):
-                    conn.execute(text(_upsert_sql(self.is_pg)), payload)
-                else:
-                    logger.warning("predictions_log 缺少唯一索引/约束（A3 迁移被中止），本次回退为追加写入 %d 行",
-                                   len(payload))
-                    conn.execute(text(_append_sql(self.is_pg)), payload)
+            if self.is_pg and len(payload) >= _COPY_MIN_ROWS:
+                from db.shim import CN_TZ
+                ts_val = datetime.now(CN_TZ) if now is None else now
+                self._log_batch_copy_pg(payload, ts_val)
+            else:
+                with self.write() as conn:
+                    if has_unique_index(conn, is_pg=self.is_pg):
+                        conn.execute(text(_upsert_sql(self.is_pg)), payload)
+                    else:
+                        logger.warning("predictions_log 缺少唯一索引/约束（A3 迁移被中止），本次回退为追加写入 %d 行",
+                                       len(payload))
+                        conn.execute(text(_append_sql(self.is_pg)), payload)
         except Exception as e:
             logger.error("log_predictions 失败: %s", e)
         return len(payload)

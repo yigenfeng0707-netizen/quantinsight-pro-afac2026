@@ -651,14 +651,13 @@ class QIDataDB:
         """批量落预测（同 model+code+asof 覆盖）。等价于 ``log_predictions_batch``（A3）。"""
         self.log_predictions_batch(model_id, rows)
 
-    def log_predictions_batch(self, model_id: str, rows: list[tuple]):
-        """批量落预测（A3：单事务 executemany upsert）。门面 → ``PredictionsRepository.log_batch``。
+    def log_predictions_batch(self, model_id: str, rows: list[tuple]) -> int:
+        """批量落预测（A3 幂等 upsert；QI-DL-065 PG 大批量走 binary COPY）。
 
-        Args:
-            model_id: 注册模型 id
-            rows: [(code, asof_date, pred_20d), ...]
+        门面 → ``PredictionsRepository.log_batch``，返回尝试写入的行数（供 train.py
+        写 metadata.predictions_logged）。
         """
-        self._predictions.log_batch(model_id, rows)
+        return self._predictions.log_batch(model_id, rows)
 
     def get_predictions(self, model_id: Optional[str] = None,
                         limit: int = 50000) -> Optional[pd.DataFrame]:
