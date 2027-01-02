@@ -81,6 +81,9 @@ def test_switch_workflow_contract_static():
     assert 'ln.startswith("[probe_env] ' not in wf
     # 线上影子比对（QI-DL-052）只告警不阻断；运行监控（DoD 7）RSS 超预算判失败
     assert '[shadow] ok=false' in wf
+    # 后台影子比对 ~70s：验收抓日志前轮询等待 [shadow] 行（最多 6×10s）
+    assert "[shadow] not in logs yet (poll $i/6)" in wf
+    assert "if grep -q '\\[shadow\\]' /tmp/mslogs/run.json" in wf
     assert '[mon] container rss peak' in wf and 'exceeds budget' in wf
     assert '[mon] sample not found' in wf
     assert 'rss0.get("within_budget") is False' in wf
