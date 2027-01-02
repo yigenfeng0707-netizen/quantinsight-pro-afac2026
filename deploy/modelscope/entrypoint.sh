@@ -34,6 +34,31 @@ if ! "$PY" scripts/prepare_db.py; then
   exit 1
 fi
 
+# PostgreSQL 内置实例（可选；QI_DB_BACKEND=postgres 时启用，默认 sqlite 完全不走此分支）：
+#   PGDATA 在容器本地盘（不放 ossfs /mnt/workspace）；快照为 pg_dump 自定义格式单文件到 <snap>/pg/
+#   （启动优先还原快照，否则 01_schema + 02_migrate 从本地 SQLite 首次迁移；停服前末次快照）。
+PG_MODE=0
+PGWATCH_PID=""
+if [ "${QI_DB_BACKEND:-sqlite}" = "postgres" ]; then
+  PG_MODE=1
+  echo "[entrypoint] [1.5/3] PostgreSQL 内置实例准备（QI_DB_BACKEND=postgres）"
+  for v in QI_PG_ADMIN_PW QI_APP_PW QI_ETL_PW QI_RO_PW; do
+    eval "val=\${$v:-}"
+    if [ -z "$val" ]; then
+      echo "[entrypoint] FATAL: QI_DB_BACKEND=postgres 需要环境变量 $v（口令只走环境变量/Studio Secrets）" >&2
+      exit 1
+    fi
+  done
+  # 应用连接串（127.0.0.1 本地实例；口令已校验为 URI 安全字符）
+  export QI_PG_DSN="postgresql://qi_app:${QI_APP_PW}@127.0.0.1:${QI_PG_PORT:-5432}/${QI_PG_DB:-qi}"
+  if ! "$PY" scripts/pg_bootstrap.py --start; then
+    echo "[entrypoint] FATAL: PostgreSQL 启动/快照还原/首次迁移失败（详见上方 [pg] 日志）。" >&2
+    exit 1
+  fi
+  "$PY" scripts/pg_bootstrap.py --watch &
+  PGWATCH_PID=$!
+fi
+
 echo "[entrypoint] [2/3] 环境探针（不阻塞；E4/E5 以解压后的 qi_data.db 为源）"
 timeout 30 "$PY" scripts/probe_env.py || echo "[entrypoint] probe_env 未正常结束（忽略，继续启动）"
 
@@ -49,9 +74,17 @@ _on_stop_signal() {
   fi
   _FINAL_DONE=1
   echo "[entrypoint] 收到 $_sig → 末次快照（reason=$_sig，预算 3s）"
+  if [ "$PG_MODE" = "1" ]; then
+    if [ -n "$PGWATCH_PID" ]; then kill -TERM "$PGWATCH_PID" 2>/dev/null || true; fi
+    "$PY" scripts/pg_bootstrap.py --snapshot --reason "$_sig" \
+      || echo "[entrypoint] PG 末次快照失败（忽略，继续退出）"
+  fi
   "$PY" scripts/prepare_db.py --final-snapshot --reason "$_sig" \
     || echo "[entrypoint] 末次快照失败（忽略，继续退出）"
   kill -TERM "$APP_PID" 2>/dev/null || true
+  if [ "$PG_MODE" = "1" ]; then
+    "$PY" scripts/pg_bootstrap.py --stop || true
+  fi
 }
 trap '_on_stop_signal SIGTERM' TERM
 trap '_on_stop_signal SIGINT' INT
@@ -61,5 +94,11 @@ wait "$APP_PID"
 APP_RC=$?
 if [ "$_FINAL_DONE" = "1" ]; then
   exit 0
+fi
+if [ "$PG_MODE" = "1" ]; then
+  # Streamlit 意外退出：先保一份快照再停 PG，避免未落盘写入丢失
+  if [ -n "$PGWATCH_PID" ]; then kill -TERM "$PGWATCH_PID" 2>/dev/null || true; fi
+  "$PY" scripts/pg_bootstrap.py --snapshot --reason app_exit || true
+  "$PY" scripts/pg_bootstrap.py --stop || true
 fi
 exit "$APP_RC"
