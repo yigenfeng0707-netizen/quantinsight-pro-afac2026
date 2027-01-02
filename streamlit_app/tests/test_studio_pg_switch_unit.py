@@ -58,9 +58,12 @@ def test_switch_workflow_contract_static():
     assert 'echo "$val"' not in wf and "echo $val" not in wf
     assert not any(ln.strip() == "set -x" for ln in wf.splitlines())  # 不得开启 shell 跟踪（注释里提到不算）
     assert "value hidden" in wf
-    # 变量值：enable→postgres，disable→sqlite
-    assert 'want="postgres"' in wf and 'want="sqlite"' in wf
-    assert "QI_DB_BACKEND" in wf
+    # 变量值（QI-DL-037 起同时管审计 sink）：enable→postgres+pg，disable→sqlite+sqlite
+    assert 'pairs="QI_DB_BACKEND=postgres QI_AUDIT_SINK=pg"' in wf
+    assert 'pairs="QI_DB_BACKEND=sqlite QI_AUDIT_SINK=sqlite"' in wf
+    assert 'flags.get("QI_AUDIT_SINK") != "pg"' in wf
+    assert "QI_AUDIT_SINK still 'pg'" in wf
+    assert "QI_DB_BACKEND" in wf and "QI_AUDIT_SINK" in wf
     # 构建状态失败态与部署工作流同口径；验收含 health + 首页 + 当前 boot 段日志判定
     for st in ("Running", "BuildFailed", "BuildError"):
         assert st in wf
