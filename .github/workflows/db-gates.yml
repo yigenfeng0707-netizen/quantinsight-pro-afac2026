@@ -17,6 +17,8 @@ on:
       - 'streamlit_app/tests/test_pg_audit_integration.py'
       - 'streamlit_app/tests/test_pg_users_integration.py'
       - 'streamlit_app/tests/test_pg_grounding_integration.py'
+      - 'streamlit_app/tests/test_pg_concurrency_integration.py'
+      - 'streamlit_app/tests/test_app_smoke.py'
       - 'streamlit_app/data/qi_data.db'
       - 'streamlit_app/data/users.db'
       - '.github/workflows/db-gates.yml'
@@ -31,6 +33,8 @@ on:
       - 'streamlit_app/tests/test_pg_audit_integration.py'
       - 'streamlit_app/tests/test_pg_users_integration.py'
       - 'streamlit_app/tests/test_pg_grounding_integration.py'
+      - 'streamlit_app/tests/test_pg_concurrency_integration.py'
+      - 'streamlit_app/tests/test_app_smoke.py'
       - 'streamlit_app/data/qi_data.db'
       - 'streamlit_app/data/users.db'
       - '.github/workflows/db-gates.yml'
@@ -44,7 +48,7 @@ jobs:
     # 仓库守卫：仅源仓库执行（fork 的 PR 触发时跑各自副本，互不干扰）
     if: github.repository == 'yigenfeng0707-netizen/quantinsight-pro-afac2026'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
 
     services:
       postgres:
@@ -150,3 +154,73 @@ jobs:
           pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(out) + "\n", encoding="utf-8")
           print("\n".join(out))
           EOF
+
+  # QI-DL-043：PG 后端 19 页 AppTest + 50 并发会话连接压测。
+  # 独立 job + 全新 service container：迁移后原始快照直接跑页面，不与写集成测试共用容器——
+  # 2027-01-02 首跑教训：同容器时集成测试写入的合成 macro_snapshot 行（cpi 为 float）
+  # 被「另类数据仪表盘」页读到导致 TypeError: 'float' object is not subscriptable。
+  pg-app-smoke:
+    if: github.repository == 'yigenfeng0707-netizen/quantinsight-pro-afac2026'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: qi
+          POSTGRES_PASSWORD: ci_ephemeral_pg_admin_pw
+          TZ: Asia/Shanghai
+          PGTZ: Asia/Shanghai
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d qi"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+
+    env:
+      QI_PG_PORT: '5432'
+      QI_PG_ADMIN_PW: ci_ephemeral_pg_admin_pw
+      QI_APP_PW: ci_ephemeral_qi_app_pw
+      QI_ETL_PW: ci_ephemeral_qi_etl_pw
+      QI_RO_PW: ci_ephemeral_qi_ro_pw
+      SRC_DIR: ${{ github.workspace }}/streamlit_app/data
+      PY: python
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install --no-cache-dir -r streamlit_app/requirements.txt "psycopg[binary]" psycopg_pool tzdata pytest
+
+      - name: Run migration gates (01→05 via deploy/pg/ci_run.sh)
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: bash deploy/pg/ci_run.sh
+
+      - name: Run QI-DL-043 AppTest smoke on PostgreSQL backend (19 pages)
+        working-directory: streamlit_app
+        env:
+          QI_TEST_PG_DSN: postgresql://qi_app:${{ env.QI_APP_PW }}@127.0.0.1:5432/qi
+          TZ: Asia/Shanghai
+          PYTHONIOENCODING: utf-8
+        run: |
+          python -m pytest tests/test_app_smoke.py -q -p no:cacheprovider --tb=short -k pg
+
+      - name: Run QI-DL-043 50 concurrent sessions stress (PG)
+        working-directory: streamlit_app
+        env:
+          QI_TEST_PG_DSN: postgresql://qi_app:${{ env.QI_APP_PW }}@127.0.0.1:5432/qi
+          QI_TEST_PG_ADMIN_DSN: postgresql://postgres:${{ env.QI_PG_ADMIN_PW }}@127.0.0.1:5432/qi
+          TZ: Asia/Shanghai
+          PYTHONIOENCODING: utf-8
+        run: |
+          python -m pytest tests/test_pg_concurrency_integration.py -q -p no:cacheprovider --tb=short

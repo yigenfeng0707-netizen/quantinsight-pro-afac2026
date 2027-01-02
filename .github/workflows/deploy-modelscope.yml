@@ -256,11 +256,13 @@ jobs:
         run: |
           set -e
           sleep 30
-          for i in $(seq 1 30); do
+          # 2027-01-02 实测：镜像加 apt 安装 postgresql 后构建约 16–18 分钟（导出/推层 ~9 分钟），
+          # 原 30 轮 × 30s = 15 分钟上限会在镜像刚推完时误报失败（部署其实成功）。上限提到 60 轮 = 30 分钟。
+          for i in $(seq 1 60); do
             status=$(curl -s -H "Authorization: Bearer $MS_TOKEN" -A "Mozilla/5.0" \
               "https://modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO" \
               | jq -r '.data.status // empty')
-            echo "[attempt $i/30] status: $status"
+            echo "[attempt $i/60] status: $status"
             case "$status" in
               Running)
                 echo "=== Studio is RUNNING ==="; exit 0 ;;
