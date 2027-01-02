@@ -1,0 +1,287 @@
+# 容器内 PostgreSQL 线上切换开关（QI-DL-053 · 零成本方案 A：魔搭容器内自带 PostgreSQL 17）
+#
+# 线上后端由 Studio 环境变量 QI_DB_BACKEND 决定（deploy/modelscope/entrypoint.sh）：
+#   未设置 / sqlite  → 默认 SQLite 路径（零变化：快照 users.db/audit.db + 解压 qi_data_db.gz）
+#   postgres         → 启动容器内置 PostgreSQL 17：initdb → 快照还原（<snap>/pg/qi.dump）或首次迁移
+#                      （02_migrate.py 从本地 SQLite）→ watch 后台快照 → SIGTERM/app_exit 末次快照
+#
+# 为什么做成工作流：魔搭 OpenAPI 令牌（MODELSCOPE_API_KEY）只存在于 GitHub Actions Secrets，
+# 本机不落盘；把「配 Studio Secrets / 改变量 / 触发重建 / 盯构建 / 验收容器日志」做成可审计的
+# workflow_dispatch 开关，每次操作都在 Actions 有记录。口令只在首次 enable 时用 openssl 生成并写入
+# Studio Secrets（已存在则保留、永不覆盖、永不打印），之后所有重建沿用同一组口令。
+#
+# 用法（GitHub → Actions → Studio PG Switch → Run workflow）：
+#   action=status   只读：查看 QI_DB_BACKEND 当前值、QI_PG_* 密钥是否就绪、Studio 状态
+#   action=enable   切到容器内 PG：缺的 QI_PG_*_PW 生成写入 Studio Secrets（已有保留）→
+#                   QI_DB_BACKEND=postgres → /deploy → 盯到 Running → 验 health/首页/容器 [pg] 日志
+#   action=disable  回滚到 SQLite：QI_DB_BACKEND=sqlite → /deploy → 盯到 Running → 验 health/日志无 PG
+#                   （PG 期间新注册用户回滚前需先导出回灌，见 deploy/pg/README.md「线上切换与回滚」）
+#
+# 与 deploy-modelscope.yml 的关系：后者的「Sync Studio environment variables」只幂等同步它自己的
+# desired 列表（QI_PERSIST/QI_SNAP_*），不覆盖也不删除本工作流管理的 QI_DB_BACKEND；日常部署沿用当前开关。
+# 并发组与部署工作流相同（modelscope-deploy，cancel-in-progress: false）——切换与重建串行，不互相打断。
+
+name: Studio PG Switch (in-container PostgreSQL)
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'status（只读）/ enable（切到容器内 PG）/ disable（回滚 SQLite）'
+        required: true
+        default: 'status'
+        type: choice
+        options:
+          - status
+          - enable
+          - disable
+
+permissions:
+  contents: read
+
+concurrency:
+  group: modelscope-deploy
+  cancel-in-progress: false
+
+jobs:
+  switch:
+    if: github.repository == 'yigenfeng0707-netizen/quantinsight-pro-afac2026'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      MS_TOKEN: ${{ secrets.MODELSCOPE_API_KEY }}
+      MS_OWNER: ${{ vars.MS_OWNER }}
+      MS_REPO: ${{ vars.MS_REPO_NAME }}
+      ACTION: ${{ inputs.action }}
+    steps:
+      - name: Validate inputs
+        run: |
+          set -e
+          case "$ACTION" in status|enable|disable) ;; *) echo "::error::unknown action: $ACTION"; exit 1;; esac
+          [ -n "$MS_TOKEN" ] || { echo "::error::MODELSCOPE_API_KEY 未配置"; exit 1; }
+          [ -n "$MS_OWNER" ] && [ -n "$MS_REPO" ] || { echo "::error::MS_OWNER / MS_REPO_NAME 变量未配置"; exit 1; }
+          echo "action=$ACTION studio=$MS_OWNER/$MS_REPO"
+
+      # 只读状态：变量（明文）+ 密钥存在性（GET /secrets 只返回 key/description，不返回值）+ Studio 状态
+      - name: Show current switch state
+        run: |
+          set -e
+          base="https://modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO"
+          auth="Authorization: Bearer $MS_TOKEN"
+          ua="Mozilla/5.0"
+          vars=$(curl -s -H "$auth" -A "$ua" "$base/variables")
+          if ! echo "$vars" | jq -e '.success == true' >/dev/null 2>&1; then
+            echo "GET variables failed: ${vars:0:300}"; exit 1
+          fi
+          cur=$(echo "$vars" | jq -r '.data.variables[]? | select(.key=="QI_DB_BACKEND") | .value' | head -1)
+          echo "QI_DB_BACKEND=${cur:-<unset → sqlite>}"
+          echo "$vars" | jq -r '.data.variables[]? | "variable: \(.key)=\(.value)"'
+          secs=$(curl -s -H "$auth" -A "$ua" "$base/secrets")
+          if ! echo "$secs" | jq -e '.success == true' >/dev/null 2>&1; then
+            echo "GET secrets failed: ${secs:0:300}"; exit 1
+          fi
+          for key in QI_PG_ADMIN_PW QI_APP_PW QI_ETL_PW QI_RO_PW; do
+            n=$(echo "$secs" | jq -r --arg k "$key" '[.data.secrets[]? | select(.key==$k)] | length')
+            if [ "$n" != "0" ]; then echo "secret present: $key"; else echo "secret missing: $key"; fi
+          done
+          st=$(curl -s -H "$auth" -A "$ua" "$base" | jq -r '.data.status // "?"')
+          echo "studio status: $st"
+
+      # 首次启用时生成 4 个角色口令（postgres/qi_app/qi_etl/qi_dataagent_ro）写入 Studio Secrets。
+      # 已存在的一律保留（PGDATA 内的角色口令由 entrypoint 每次启动按 env 重置，换值反而会与快照/预期不一致）；
+      # 生成值只放 shell 变量与 curl 请求体，绝不 echo、绝不 set -x；openssl rand -hex 16 = 32 位 [0-9a-f]，URI 安全。
+      - name: Provision PG secrets (generate once, never overwrite, never print)
+        if: inputs.action == 'enable'
+        run: |
+          set -euo pipefail
+          base="https://modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO/secrets"
+          auth="Authorization: Bearer $MS_TOKEN"
+          ua="Mozilla/5.0"
+          current=$(curl -s -H "$auth" -A "$ua" "$base")
+          if ! echo "$current" | jq -e '.success == true' >/dev/null 2>&1; then
+            echo "GET secrets failed: ${current:0:300}"; exit 1
+          fi
+          for key in QI_PG_ADMIN_PW QI_APP_PW QI_ETL_PW QI_RO_PW; do
+            exists=$(echo "$current" | jq -r --arg k "$key" '[.data.secrets[]? | select(.key==$k)] | length')
+            if [ "$exists" != "0" ]; then
+              echo "keep existing secret: $key (never overwritten)"
+              continue
+            fi
+            val=$(openssl rand -hex 16)
+            if [ "${#val}" -ne 32 ]; then echo "::error::password generation failed for $key"; exit 1; fi
+            payload=$(jq -nc --arg k "$key" --arg v "$val" \
+              --arg d "in-container PG role password (QI-DL-053; generated once, kept across rebuilds)" \
+              '{key:$k,value:$v,description:$d}')
+            code=$(curl -s -o /tmp/sec.json -w "%{http_code}" -X POST "$base" -H "$auth" -A "$ua" \
+              -H "Content-Type: application/json" -d "$payload")
+            if [ "$code" = "409" ]; then
+              echo "already exists (409): $key (kept)"
+            elif [ "$code" = "200" ] || [ "$code" = "201" ]; then
+              echo "created secret: $key (len=${#val}, value hidden)"
+            else
+              echo "POST $key -> HTTP $code: $(head -c 300 /tmp/sec.json)"; exit 1
+            fi
+          done
+          echo "PG secrets provisioned (values never printed)"
+
+      # 变量即开关：enable → postgres；disable → sqlite（显式值，entrypoint 默认分支同样走 sqlite）
+      - name: Set QI_DB_BACKEND variable
+        if: inputs.action != 'status'
+        run: |
+          set -euo pipefail
+          if [ "$ACTION" = "enable" ]; then want="postgres"; else want="sqlite"; fi
+          base="https://modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO/variables"
+          auth="Authorization: Bearer $MS_TOKEN"
+          ua="Mozilla/5.0"
+          current=$(curl -s -H "$auth" -A "$ua" "$base")
+          if ! echo "$current" | jq -e '.success == true' >/dev/null 2>&1; then
+            echo "GET variables failed: ${current:0:300}"; exit 1
+          fi
+          cur=$(echo "$current" | jq -r '.data.variables[]? | select(.key=="QI_DB_BACKEND") | .value' | head -1)
+          if [ "$cur" = "$want" ]; then
+            echo "ok QI_DB_BACKEND already $want (unchanged)"
+            exit 0
+          fi
+          desc="数据库后端开关（QI-DL-053 容器内 PG）：postgres=容器内置 PostgreSQL 17（快照还原/首次迁移），sqlite=默认 SQLite 路径；由 studio-pg-switch 工作流管理"
+          body=$(jq -nc --arg k QI_DB_BACKEND --arg v "$want" --arg d "$desc" '{key:$k,value:$v,description:$d}')
+          if [ -n "$cur" ]; then
+            code=$(curl -s -o /tmp/var.json -w "%{http_code}" -X PUT "$base" -H "$auth" -A "$ua" \
+              -H "Content-Type: application/json" -d "$body")
+          else
+            code=$(curl -s -o /tmp/var.json -w "%{http_code}" -X POST "$base" -H "$auth" -A "$ua" \
+              -H "Content-Type: application/json" -d "$body")
+            if [ "$code" = "409" ]; then   # 已存在（列表快照过期）：退回 PUT
+              code=$(curl -s -o /tmp/var.json -w "%{http_code}" -X PUT "$base" -H "$auth" -A "$ua" \
+                -H "Content-Type: application/json" -d "$body")
+            fi
+          fi
+          { [ "$code" = "200" ] || [ "$code" = "201" ]; } || { echo "set QI_DB_BACKEND -> HTTP $code: $(head -c 300 /tmp/var.json)"; exit 1; }
+          echo "QI_DB_BACKEND: ${cur:-<unset>} -> $want"
+
+      - name: Trigger deploy (rebuild with new env)
+        if: inputs.action != 'status'
+        run: |
+          set -e
+          resp=$(curl -s -X POST "https://modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO/deploy" \
+            -H "Authorization: Bearer $MS_TOKEN" -A "Mozilla/5.0" -H "Content-Type: application/json")
+          echo "Deploy response: $resp"
+          status=$(echo "$resp" | jq -r '.data.status // .Status // empty')
+          if echo "$resp" | grep -qi '"Code":110\|error\|Error' && [ -z "$status" ]; then
+            echo "Deploy trigger may have failed"; exit 1
+          fi
+          echo "Deploy triggered, status: $status"
+
+      # 与 deploy-modelscope.yml 相同口径：apt 装 postgresql 后构建约 16–18 分钟，上限 60 轮 × 30s = 30 分钟
+      - name: Monitor build status
+        if: inputs.action != 'status'
+        run: |
+          set -e
+          sleep 30
+          for i in $(seq 1 60); do
+            status=$(curl -s -H "Authorization: Bearer $MS_TOKEN" -A "Mozilla/5.0" \
+              "https://modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO" | jq -r '.data.status // empty')
+            echo "[attempt $i/60] status: $status"
+            case "$status" in
+              Running) echo "=== Studio is RUNNING ==="; exit 0 ;;
+              Failed|Error|BuildFailed|BuildError)
+                echo "=== Build FAILED (status=$status) ==="; exit 1 ;;
+            esac
+            sleep 30
+          done
+          echo "Timed out waiting for Running"; exit 1
+
+      # 验收：health（浏览器 UA，CDN 拦默认 curl UA）+ 首页 200 + 容器运行日志里的 [pg]/[entrypoint]/[probe_env] 行。
+      # 日志按「最后一次 [entrypoint] host= 起的当前 boot 段」解析（避免历史日志累积误判）：
+      #   enable  ：必须出现 "start done backend=postgres"，且出现「首次迁移完成」或「快照还原核对通过」；
+      #             有 [probe_env] 行时还要求 flags.QI_DB_BACKEND=postgres、secrets_present.QI_PG_DSN=true 且 4 个口令为 true
+      #   disable ：当前 boot 段不得出现 "start done backend=postgres"（回到默认 SQLite 路径）
+      # 检查失败时打印 build 日志尾部便于定位。
+      - name: Verify service health and container PG logs
+        if: inputs.action != 'status'
+        run: |
+          set -e
+          sleep 20
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+          base_url="https://${MS_OWNER}-${MS_REPO}.ms.show"
+          code=$(curl -s -o /tmp/health.txt -w "%{http_code}" -A "$UA" "$base_url/_stcore/health")
+          echo "health -> HTTP $code body=$(head -c 40 /tmp/health.txt)"
+          if [ "$code" != "200" ] || ! grep -q "ok" /tmp/health.txt; then
+            echo "::error::health check failed"; exit 1
+          fi
+          pcode=$(curl -s -o /tmp/page.html -w "%{http_code}" -A "$UA" "$base_url/")
+          echo "home -> HTTP $pcode"
+          if [ "$pcode" != "200" ]; then echo "::error::home page not 200"; exit 1; fi
+          mkdir -p /tmp/mslogs
+          for lt in run build; do
+            lcode=$(curl -s -o "/tmp/mslogs/$lt.json" -w "%{http_code}" \
+              -H "Authorization: Bearer $MS_TOKEN" -A "Mozilla/5.0" \
+              "https://modelscope.cn/openapi/v1/studios/$MS_OWNER/$MS_REPO/logs/$lt" || echo "000")
+            echo "logs/$lt -> HTTP $lcode ($(wc -c < "/tmp/mslogs/$lt.json" 2>/dev/null || echo 0) bytes)"
+          done
+          python3 - <<'EOF'
+          import json, os, pathlib, re, sys
+          out = pathlib.Path("/tmp/mslogs")
+          def text_of(name):
+              p = out / name
+              if not p.exists() or p.stat().st_size == 0:
+                  return ""
+              raw = p.read_text(encoding="utf-8", errors="replace")
+              try:
+                  d = json.loads(raw)
+              except Exception:
+                  return raw
+              def walk(x):
+                  if isinstance(x, str):
+                      return x
+                  if isinstance(x, dict):
+                      return "\n".join(walk(v) for v in x.values())
+                  if isinstance(x, list):
+                      return "\n".join(walk(v) for v in x)
+                  return ""
+              return walk(d)
+          run = text_of("run.json")
+          build = text_of("build.json")
+          idx = run.rfind("[entrypoint] host=")
+          boot = run[idx:] if idx >= 0 else run
+          for ln in boot.splitlines():
+              if ln.startswith("[pg]") or ln.startswith("[entrypoint]") or ln.startswith("[prepare_db]") or "[probe_env]" in ln:
+                  print(ln[:6000])
+          action = os.environ.get("ACTION", "")
+          problems = []
+          probe = None
+          for ln in boot.splitlines():
+              if ln.startswith("[probe_env] ") and '"probe_version"' in ln:
+                  try:
+                      probe = json.loads(ln[len("[probe_env] "):])
+                  except Exception:
+                      probe = None
+          if action == "enable":
+              if "start done backend=postgres" not in boot:
+                  problems.append("missing '[pg] start done backend=postgres' in current boot")
+              if ("首次迁移完成" not in boot) and ("快照还原核对通过" not in boot):
+                  problems.append("neither first migration nor snapshot restore found in current boot")
+              if probe is None:
+                  print("::warning::[probe_env] line not found in current boot (probe timeout?)")
+              else:
+                  flags = probe.get("env", {}).get("flags", {})
+                  pres = probe.get("env", {}).get("secrets_present", {})
+                  if flags.get("QI_DB_BACKEND") != "postgres":
+                      problems.append(f"probe flags.QI_DB_BACKEND={flags.get('QI_DB_BACKEND')!r} != 'postgres'")
+                  for k in ("QI_PG_DSN", "QI_PG_RO_DSN", "QI_PG_ADMIN_PW", "QI_APP_PW", "QI_ETL_PW", "QI_RO_PW"):
+                      if pres.get(k) is not True:
+                          problems.append(f"probe secrets_present.{k}={pres.get(k)!r} != True")
+          elif action == "disable":
+              if "start done backend=postgres" in boot:
+                  problems.append("unexpected '[pg] start done backend=postgres' in current boot after disable")
+              if probe is not None:
+                  flags = probe.get("env", {}).get("flags", {})
+                  if flags.get("QI_DB_BACKEND") == "postgres":
+                      problems.append("probe flags.QI_DB_BACKEND still 'postgres' after disable")
+          if problems:
+              for p in problems:
+                  print("::error::" + p)
+              print("--- build log tail ---")
+              print("\n".join(build.splitlines()[-40:]))
+              sys.exit(1)
+          print(f"container log check OK for action={action}")
+          EOF

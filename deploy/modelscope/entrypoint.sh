@@ -51,6 +51,9 @@ if [ "${QI_DB_BACKEND:-sqlite}" = "postgres" ]; then
   done
   # 应用连接串（127.0.0.1 本地实例；口令已校验为 URI 安全字符）
   export QI_PG_DSN="postgresql://qi_app:${QI_APP_PW}@127.0.0.1:${QI_PG_PORT:-5432}/${QI_PG_DB:-qi}"
+  # 只读角色连接串（QI-DL-036 层 2：DataAgent 只读 SQL 护栏要求显式 QI_PG_RO_DSN 指向 qi_dataagent_ro，
+  # 禁止回落到 QI_PG_DSN；同时供 readiness 只读池使用）。口令只来自环境变量，不落盘、不打印。
+  export QI_PG_RO_DSN="postgresql://qi_dataagent_ro:${QI_RO_PW}@127.0.0.1:${QI_PG_PORT:-5432}/${QI_PG_DB:-qi}"
   if ! "$PY" scripts/pg_bootstrap.py --start; then
     echo "[entrypoint] FATAL: PostgreSQL 启动/快照还原/首次迁移失败（详见上方 [pg] 日志）。" >&2
     exit 1
