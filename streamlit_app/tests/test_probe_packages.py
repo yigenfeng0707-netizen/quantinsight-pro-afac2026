@@ -26,10 +26,11 @@ def probe_env():
 
 def test_requirement_names_parses_real_requirements(probe_env):
     names = probe_env.requirement_names()
-    # 真实 requirements.txt：20 个直接依赖（QI-DL-017 钉版后 pyarrow 升为直接依赖；QI-DL-032 加 sqlalchemy；
-    # 容器内 PG 支持加 psycopg[binary]），注释行与版本约束都被剥掉
-    assert len(names) == 20 and len(set(names)) == 20
-    for must in ("pandas", "numpy", "pyarrow", "streamlit", "sqlalchemy", "psycopg", "scikit-learn", "python-docx"):
+    # 真实 requirements.txt：21 个直接依赖（QI-DL-017 钉版后 pyarrow 升为直接依赖；QI-DL-032 加 sqlalchemy；
+    # 容器内 PG 支持加 psycopg[binary]；QI-DL-036 DataAgent SQL 护栏加 sqlglot），注释行与版本约束都被剥掉
+    assert len(names) == 21 and len(set(names)) == 21
+    for must in ("pandas", "numpy", "pyarrow", "streamlit", "sqlalchemy", "psycopg", "sqlglot",
+                 "scikit-learn", "python-docx"):
         assert must in names
 
 
