@@ -17,6 +17,7 @@ TodoList V1.1：QI-DL-030（本地 PG + 5 角色 + selfcheck 45/45）、QI-DL-03
 | `gen_verify.py` → `03_verify.sql` | 由 02 的表规格生成 PG 侧校验：§1 行数 §2 逐列 count/null/min/max/sum §3 不变量 §4 data_meta | psql |
 | `04_reconcile.py` | SQLite↔PG 逐行逐位对账（float64 按二进制位）+ 金标接地值；`RESULT: PASS` 才算过 | 同 02 |
 | `05_guard_selfcheck.py` | 45 条用例：A 只读角色 / B 应用角色 / C ETL / D 属主 vs append-only·FK / E 类型 / F 连接池 / G pandas | 四个角色各一连接 |
+| `backup.sh`（+ `scripts/install_pg_backup_task.ps1`） | 本地每日备份：`pg_dump -Fc` → `_archive/backups/pg/`，保留 30 份，带 sha256 manifest；计划任务每日 03:30（QI-DL-044，见下节） | `postgres`（容器内 unix socket） |
 | `examples/migrate_manifest_20270101_local.json` | 上次实测 manifest 样例：各表行数、去重数、`identity_next` | — |
 
 ## 命令序列（Git Bash；Python ≥ 3.10）
@@ -73,9 +74,46 @@ S/I/U/D = SELECT/INSERT/UPDATE/DELETE。库级：`CONNECT` 授三个 LOGIN 角�
 | 实例 | Docker `postgres:17-alpine`，仅 `127.0.0.1:5433`，无 TLS | RDS PG 17：`sslmode=verify-full`、`scram-sha-256`、白名单按 E9；DSN 经 Studio Secrets 注入 |
 | 执行身份 | 超级用户 `postgres` | 无超级用户：执行账号需 CREATEROLE、目标库属主、且为 `qi_owner` 成员（`GRANT qi_owner TO <账号>`）；01/02 内部已 `SET ROLE qi_owner` |
 | 口令 | 本地一次性值（`.env` + `-v`） | 生产 secrets；切换日全员改密（A8），不搬旧哈希 |
-| 备份 | 不需要（`down -v` 即销毁） | RDS 自动备份 + PITR，每周 pg_dump 到 OSS |
+| 备份 | `backup.sh` 每日 `pg_dump -Fc` → 工作区 `_archive/backups/pg/`（保留 30 份，带 sha256 manifest）+ 计划任务 `QIPgDailyBackup`；恢复演练见下节 | RDS 自动备份 + PITR，每周 pg_dump 到 OSS |
 
 相同之处：schema / 角色 / 权限 / GUC / 02–05 脚本完全复用；合并到 `main` 时 `QI_DB_BACKEND` 默认仍为 `sqlite`。
+
+## 本地备份与恢复演练（QI-DL-044）
+
+| 文件 | 作用 |
+|---|---|
+| `backup.sh` | 对运行中的本地 PG（默认容器 `qi-pg-local`）执行 `pg_dump -Fc -Z 6` → `pg_restore --list` 校验可读 → 原子落盘到 `<工作区>/_archive/backups/pg/qi_YYYYMMDD_HHMMSS.dump` + sidecar `.json`（file / bytes / sha256 / created_at / container / db / pg_version）+ 追加 `backup.log`；按文件名时间戳保留最近 `QI_BACKUP_KEEP`（默认 30）份并同步删 sidecar；容器未运行且存在 `deploy/pg/.env` 时先 `docker compose up -d --wait`，备份完停回原状态。任一步失败非零退出、不留半成品（`trap cleanup EXIT` 清临时文件）。 |
+| `scripts/install_pg_backup_task.ps1`（仓库根 `scripts/`） | 注册 Windows 计划任务 `QIPgDailyBackup`：每日 03:30 以当前用户经 Git Bash 运行 `backup.sh`（`-At "03:30"` 可改）；卸载 `Unregister-ScheduledTask -TaskName QIPgDailyBackup -Confirm:$false`。脚本须存为 UTF-8 **带 BOM**（Windows PowerShell 5.1 才按 UTF-8 解析中文，否则路径变量解析为 `$null`）。 |
+
+备份目录在工作区 `_archive/backups/pg/`（仓库之外，不入 git）。日常用法：
+
+```bash
+bash deploy/pg/backup.sh                                            # 立即备份一次
+QI_BACKUP_KEEP=7 bash deploy/pg/backup.sh                           # 临时改保留份数
+QI_BACKUP_DIR=/tmp/x QI_PG_START=0 bash deploy/pg/backup.sh         # 自定目录 / 不自动拉起容器
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install_pg_backup_task.ps1   # 注册每日 03:30 任务
+```
+
+**恢复演练（发版前 / 至少每季度一次）**：
+
+```bash
+# 1) 起一个一次性 PG 17 容器（不碰源实例；端口 5434）
+docker run -d --name qi-pg-restore -e POSTGRES_USER=postgres -e POSTGRES_DB=qi \
+  -e POSTGRES_PASSWORD=<一次性口令> -e TZ=Asia/Shanghai -e PGTZ=Asia/Shanghai -p 5434:5432 postgres:17-alpine
+# 2) 建角色 / schema（dump 只含库对象、不含集群角色）→ 还原最新 dump
+docker exec -i qi-pg-restore psql -U postgres -d qi -v ON_ERROR_STOP=1 \
+  -v qi_app_pw=<口令> -v qi_etl_pw=<口令> -v qi_ro_pw=<口令> < 01_schema.sql
+docker exec -i qi-pg-restore pg_restore -U postgres -d qi --clean --if-exists --single-transaction \
+  < ../../_archive/backups/pg/qi_YYYYMMDD_HHMMSS.dump
+# 3) 校验：03_verify.sql 不变量 + 04_reconcile.py 对源 SQLite 逐行逐位
+docker exec -i qi-pg-restore psql -U postgres -d qi -v ON_ERROR_STOP=1 < 03_verify.sql
+$PY 04_reconcile.py --qi ../../streamlit_app/data/qi_data.db --users ../../streamlit_app/data/users.db \
+  --pg-admin-dsn "postgresql://postgres:<口令>@127.0.0.1:5434/qi"     # 期望 RESULT: PASS — all tables bit-identical
+docker rm -f qi-pg-restore
+```
+
+实测（2027-01-02，PG 17.12）：`qi_20270102_130513.dump`（5,094,225 B）还原到 `qi-pg-restore` 后，20 表 `04_reconcile.py` 全部 `mism=0`、行级 sha256 与源 SQLite 逐表相同、`RESULT: PASS — all tables bit-identical`；金标 `174,144,069,958.25` 按位一致；`03_verify.sql` 不变量 `predictions_dup_groups=0` / `login_orphans=0` / `usage_orphans=0`、`seq_last_value 165341 ≥ max_id 162944`。计划任务 `QIPgDailyBackup` 注册后手动触发 `LastTaskResult=0`，产出 `qi_20270102_131745.dump`（与手动备份同字节数；`pg_dump -Fc` 含生成时间头，sha256 每次不同属正常）。保留策略用假 `docker` shim 单测（`streamlit_app/tests/test_pg_backup_unit.py` ×4，含校验失败不落正式文件）。
+边界：计划任务运行前提是本地 PG 容器在运行（或 `deploy/pg/.env` 存在以便脚本自动 `compose up`）；本地 PG 容器为一次性实例时，机器重启后需先按上文命令序列拉起再依赖每日备份。
 
 ## 备注
 - 改 `02_migrate.py` 的 `TABLES` 后须重跑 `python gen_verify.py` 再生成 `03_verify.sql`；`04_reconcile.py` 与 02 共用同一份转换/去重代码。
