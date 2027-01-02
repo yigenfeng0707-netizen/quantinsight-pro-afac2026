@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from ml.features import (FEATURE_COLS, FEATURE_SOURCES, LABEL_COL,
-                         build_feature_matrix, data_hash)
+                         build_feature_matrix_ex, data_hash)
 from ml.registry import MODELS_DIR, register
 
 
@@ -88,13 +88,18 @@ def main() -> int:
 
     t0 = time.time()
     print("[1/3] 构建真实特征矩阵…")
-    df = build_feature_matrix(db, asof=args.asof)
+    # QI-DL-061：内容寻址缓存（同 snapshot 同参数 → Parquet 命中，逐位一致）；
+    # snapshot_sha256/financials_sha256 进 metadata，训练可复现
+    df, fmeta = build_feature_matrix_ex(db, asof=args.asof)
     if df.empty:
         print("特征矩阵为空，终止")
         return 1
     dh = data_hash(df)
     print(f"    {df['code'].nunique()} 标的 × {len(df)} 行，"
           f"窗口 {df['date'].min()}~{df['date'].max()}，hash={dh}")
+    print(f"    snapshot_sha256={str(fmeta.get('snapshot_sha256'))[:16]}… "
+          f"feature_cache={'hit' if fmeta.get('hit') else 'miss'} "
+          f"({fmeta.get('build_ms', '?')} ms)")
 
     print(f"[2/3] walk-forward {args.folds} 折训练…")
     model, fold_ics, overall_ic = train_walkforward(df, n_folds=args.folds)
@@ -123,6 +128,11 @@ def main() -> int:
         "feature_sources": FEATURE_SOURCES,
         "label": "forward 20d return (close.shift(-20)/close-1)",
         "data_hash": dh,
+        "snapshot_sha256": fmeta.get("snapshot_sha256"),
+        "financials_sha256": fmeta.get("financials_sha256"),
+        "feature_cache": {"key": fmeta.get("key"), "hit": bool(fmeta.get("hit")),
+                          "path": fmeta.get("cache_path"),
+                          "build_ms": fmeta.get("build_ms")},
         "window": {"min_date": str(df["date"].min()),
                    "max_date": str(df["date"].max()),
                    "rows": len(df), "codes": int(df["code"].nunique())},

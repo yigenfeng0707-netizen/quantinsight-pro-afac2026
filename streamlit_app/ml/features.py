@@ -21,6 +21,9 @@ from features.parquet_cache import get_stock_history_df
 
 logger = logging.getLogger(__name__)
 
+# builder 逻辑版本：特征构建逻辑变更时 +1（内容寻址键随之更换，旧缓存自动失效）
+BUILDER_VERSION = 1
+
 # 特征 → 数据来源（生产透明度：写进模型 metadata）
 FEATURE_SOURCES = {
     "PE_TTM": "imputed", "PB": "imputed", "PS_TTM": "imputed",
@@ -120,20 +123,16 @@ def _technical_factors(hist: pd.DataFrame) -> pd.DataFrame:
     return hist
 
 
-def _financial_factors(hist: pd.DataFrame, db) -> pd.DataFrame:
-    """财务因子：披露时点对齐（merge_asof 防前视）。缺失列补 NaN。"""
+def _financial_factors(hist: pd.DataFrame, fin: pd.DataFrame) -> pd.DataFrame:
+    """财务因子：披露时点对齐（merge_asof 防前视）。缺失列补 NaN。
+
+    QI-DL-061：``fin`` 由调用方一次读出（``db.scan_financials()`` 全表 4 列），
+    供内容哈希与本函数共用同一份输入；空帧语义与旧版「读失败/无数据」一致。
+    """
     out_cols = ["Revenue_Growth", "NetProfit_Growth", "Gross_Margin"]
     for c in out_cols:
         hist[c] = np.nan
-    try:
-        # QI-DL-019：只读连接按操作开关（不再借用已弃用的 _get_conn 线程本地长连接）
-        with db.connection(read_only=True) as conn:
-            fin = pd.read_sql(
-                "SELECT code, period, metric_key, value FROM financials", conn)
-    except Exception as e:
-        logger.warning("financials 读取失败: %s", e)
-        return hist
-    if fin.empty:
+    if fin is None or fin.empty:
         return hist
 
     fin["period_date"] = pd.to_datetime(fin["period"])
@@ -141,9 +140,12 @@ def _financial_factors(hist: pd.DataFrame, db) -> pd.DataFrame:
     annual = fin[fin["period"].str.endswith("-12-31")].sort_values(
         ["code", "period_date"])
 
-    # 逐码标记上一期年报（YoY 分母）
+    # 逐码逐指标标记上一期年报（YoY 分母）。QI-DL-061：必须按 (code, metric_key) 分组——
+    # scan_financials 返回 ORDER BY code, period, metric_key，同一 period 下不同指标相邻，
+    # 仅按 code shift 会把 gross_margin 等水平值错当 revenue 的上期值（旧读取路径靠
+    # 无 ORDER BY 的行序侥幸正确；这里修正为语义正确的分组 shift）。
     annual = annual.sort_values(["code", "period_date"])
-    annual["prev_value"] = annual.groupby("code")["value"].shift(1)
+    annual["prev_value"] = annual.groupby(["code", "metric_key"])["value"].shift(1)
 
     metric_map = {
         "revenue": ("Revenue_Growth", "growth"),
@@ -182,12 +184,15 @@ def _forward_return_20d(hist: pd.DataFrame) -> pd.Series:
     return hist.groupby("code", sort=False)["close"].shift(-20) / hist["close"] - 1.0
 
 
-def build_feature_matrix(db, min_history: int = 120,
-                         asof: Optional[str] = None) -> pd.DataFrame:
-    """构建 (code, date) 级特征矩阵 + 前向 20 日收益标签。"""
-    # QI-DL-023：全表走 Parquet 缓存（缺失/过期自动回退 SQLite），再按原 SQL 做
-    # `WHERE close IS NOT NULL` 过滤与列投影，结果与改造前 read_sql 完全一致
-    hist = get_stock_history_df(db)
+def build_from_inputs(hist: pd.DataFrame, fin: pd.DataFrame,
+                      min_history: int = 120, asof: Optional[str] = None) -> pd.DataFrame:
+    """由 history + financials 输入帧构建特征矩阵（纯函数；内容寻址层的 builder，QI-DL-061）。
+
+    ``hist``：``stock_history`` 全表（SQLite parquet 缓存 / PG ``scan_history``，列序行序 dtype 确定）；
+    ``fin``：``financials`` 建模列全表（可空帧）。输出与旧版 ``build_feature_matrix`` 逐位一致。
+    """
+    if hist is None or hist.empty:
+        return pd.DataFrame(columns=["code", "date"] + FEATURE_COLS + [LABEL_COL])
     hist = hist.loc[hist["close"].notna(),
                     ["code", "date", "close", "volume", "turnover"]] \
         .reset_index(drop=True)
@@ -197,7 +202,7 @@ def build_feature_matrix(db, min_history: int = 120,
         return pd.DataFrame(columns=["code", "date"] + FEATURE_COLS + [LABEL_COL])
 
     hist = _technical_factors(hist)
-    hist = _financial_factors(hist, db)
+    hist = _financial_factors(hist, fin)
     # 不可得因子建空列（训练侧中位数填充），保证 FEATURE_COLS 全在
     for c in FEATURE_COLS:
         if c not in hist.columns:
@@ -219,6 +224,41 @@ def build_feature_matrix(db, min_history: int = 120,
     except Exception:
         out["name"] = ""
     return out.reset_index(drop=True)
+
+
+def build_feature_matrix_ex(db, min_history: int = 120, asof: Optional[str] = None,
+                            use_cache: bool = True, refresh: bool = False) -> tuple[pd.DataFrame, dict]:
+    """构建特征矩阵并返回内容寻址 meta（``snapshot_sha256`` / cache key / 命中信息）。
+
+    QI-DL-061：``use_cache=True``（默认）走 ``ml/feature_store``——同一数据内容 + 同一参数
+    直接命中 Parquet（逐位一致，落盘前有往返校验）；``use_cache=False`` 走旧路径原地构建。
+    """
+    if not use_cache:
+        hist = get_stock_history_df(db)
+        from ml.feature_store import load_financials
+        fin = load_financials(db)
+        df = build_from_inputs(hist, fin, min_history=min_history, asof=asof)
+        meta = {"hit": False, "cached": False,
+                "snapshot_sha256": None, "financials_sha256": None}
+        return df, meta
+
+    from ml.feature_store import load_or_build_feature_matrix
+    df, meta = load_or_build_feature_matrix(
+        db, min_history=min_history, asof=asof,
+        builder=build_from_inputs, builder_version=BUILDER_VERSION,
+        feature_cols=FEATURE_COLS, label_col=LABEL_COL, refresh=refresh)
+    return df, meta
+
+
+def build_feature_matrix(db, min_history: int = 120,
+                         asof: Optional[str] = None) -> pd.DataFrame:
+    """构建 (code, date) 级特征矩阵 + 前向 20 日收益标签。
+
+    QI-DL-061：默认内容寻址缓存（同内容同参数 → Parquet 命中，逐位一致）；
+    传 ``use_cache=False``（经 :func:`build_feature_matrix_ex`）可强制原地重算。
+    """
+    df, _meta = build_feature_matrix_ex(db, min_history=min_history, asof=asof)
+    return df
 
 
 def data_hash(df: pd.DataFrame) -> str:

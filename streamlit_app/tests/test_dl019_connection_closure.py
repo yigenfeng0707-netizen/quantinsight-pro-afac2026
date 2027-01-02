@@ -1,17 +1,22 @@
 # -*- coding: utf-8 -*-
-"""QI-DL-019 收口（Phase 0 第三波）：最后两处 ``_get_conn()`` 改走 ``db.connection(read_only=True)``
+"""QI-DL-019 收口（Phase 0 第三波）+ QI-DL-061 语义演进
+=====================================================
 
-- ``features/parquet_cache.py``：命中 / 重建都经 ``db.connection(read_only=True)``（``mode=ro`` + ``query_only``，
-  每次操作开关、退出即 close）；全表物化是已知有界的分析读，单独放宽语句预算 ``REBUILD_STMT_BUDGET_MS``。
-- ``ml/features.py``：``build_feature_matrix`` 不再借用线程本地长连接，financials 读取走只读连接。
-- 为此 ``db.session.connection()`` / ``QIDataDB.connection()`` 新增 ``stmt_budget_ms`` 覆盖（None = 沿用默认）。
+QI-DL-019 时代：最后两处 ``_get_conn()`` 改走 ``db.connection(read_only=True)``。
+
+QI-DL-061 更新：``ml/features.py`` 重构为纯 builder（``build_from_inputs``）+
+内容寻址缓存（``ml/feature_store.py``），financials 读取不再直接碰连接，
+统一走仓库层 ``db.scan_financials()``（SQLite 后端内部仍经
+``connection(read_only=True)``——只读连接、退出即 close、默认读预算的
+收口语义由 ``_SpyDB.scan_financials`` 保留验证）。
 
 覆盖:
 1. ``stmt_budget_ms``：覆盖优先于 ``stmt_read_ms`` / ``stmt_write_ms``；0 = 关闭预算
 2. ``QIDataDB.connection()`` 原样透传 ``stmt_budget_ms``
 3. parquet_cache：读一律经 ``connection(read_only=True)`` 且退出即 close；重建放宽预算、命中不放宽；
    真实 ``QIDataDB`` 读路径不再触发 ``DeprecationWarning``
-4. ``ml/features.py``：financials 经只读连接读取；两个文件不再出现 ``_get_conn()``
+4. ``ml/features.py``：financials 经门面 ``scan_financials()``（内部只读连接）读取；
+   特征构建走 feature_store 内容寻址层；``ml/features.py`` 无任何裸 SQL 原语
 """
 
 from __future__ import annotations
@@ -47,7 +52,10 @@ _SLOW_UNBOUNDED = ("WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM s
 # ----------------------------------------------------------------------------
 
 class _SpyDB:
-    """与 QIDataDB 相同的鸭子接口（``connection`` / ``_db_path``），记录每次拿连接的参数与连接对象。"""
+    """与 QIDataDB 相同的鸭子接口（``connection`` / ``_db_path`` / ``is_pg`` / ``scan_financials``），
+    记录每次拿连接的参数与连接对象。"""
+
+    is_pg = False   # QI-DL-061：feature_store 读路由依据
 
     def __init__(self, path: Path, settings: CFG.DBSettings | None = None):
         self._db_path = Path(path)
@@ -62,6 +70,15 @@ class _SpyDB:
                             timeout_ms=timeout_ms, stmt_budget_ms=stmt_budget_ms) as conn:
             self.conns.append(conn)
             yield conn
+
+    def scan_financials(self):
+        """镜像 ``FundamentalsRepository.scan_financials``：只读连接 + 默认读预算，
+        退出即 close（QI-DL-019 收口语义在此保留）。"""
+        with self.connection(read_only=True) as conn:
+            df = pd.read_sql(
+                "SELECT code, period, metric_key, value FROM financials "
+                "ORDER BY code, period, metric_key", conn)
+        return None if df.empty else df
 
 
 def _make_db(path: Path, *, with_meta: bool = True, n_days: int = 80) -> int:
@@ -232,14 +249,14 @@ def test_real_qi_db_read_path_has_no_deprecation_warning(qi_db, cache_dir, tmp_p
 
 
 # ----------------------------------------------------------------------------
-# 4. ml/features.py：financials 经只读连接；两文件不再出现 _get_conn()
+# 4. ml/features.py：financials 经门面 scan_financials()（内部只读连接）；无裸 SQL 原语
 # ----------------------------------------------------------------------------
 
 def test_build_feature_matrix_reads_financials_via_read_only_connection(spy_db, cache_dir):
     fm = ml_features.build_feature_matrix(spy_db, min_history=1)
     assert len(fm) > 0
     assert all(ro is True for ro, _ in spy_db.calls)           # 全部只读
-    assert (True, None) in spy_db.calls                          # financials 读取：默认读预算
+    assert (True, None) in spy_db.calls                          # financials 经 scan_financials：默认读预算
     for c in spy_db.conns:
         _assert_closed(c)
     # 财务因子确实来自 financials 表（2024 年报营收同比 = 1.2e11 / 1.0e11 - 1）
@@ -248,45 +265,57 @@ def test_build_feature_matrix_reads_financials_via_read_only_connection(spy_db, 
 
 
 def test_financials_read_failure_degrades_to_nan(spy_db, cache_dir, monkeypatch):
-    """financials 的只读读连接打不开 → 记 warning、因子列留 NaN，特征矩阵照常返回，不抛。"""
-    orig = spy_db.connection
+    """scan_financials 打不开（如只读连接 disk I/O error）→ 记日志、因子列留 NaN，
+    特征矩阵照常返回，不抛（QI-DL-061：失败面收敛到仓库层一个入口）。"""
     state = {"n": 0}
 
-    @contextmanager
-    def _boom(*, write=False, read_only=False, timeout_ms=None, stmt_budget_ms=None):
-        if read_only and stmt_budget_ms is None:       # 命中路径与 financials 读取不放宽预算
-            state["n"] += 1
-            raise sqlite3.OperationalError("disk I/O error")
-        with orig(write=write, read_only=read_only, timeout_ms=timeout_ms,
-                  stmt_budget_ms=stmt_budget_ms) as conn:
-            yield conn
-    monkeypatch.setattr(spy_db, "connection", _boom)
+    def _boom():
+        state["n"] += 1
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(spy_db, "scan_financials", _boom)
     fm = ml_features.build_feature_matrix(spy_db, min_history=1)
     assert len(fm) > 0 and fm["Revenue_Growth"].isna().all() and fm["Gross_Margin"].isna().all()
     assert state["n"] >= 1                               # 确实走到了 financials 读取
+    for c in spy_db.conns:                                # history 读取的连接仍正常关闭
+        _assert_closed(c)
 
 
 def test_build_feature_matrix_financials_values_match_legacy_read(spy_db, cache_dir):
-    """收口只换拿连接的方式：财务因子数值与"改造前"用长连接 read_sql 的结果一致。"""
+    """收口只换拿连接的方式：scan_financials（只读连接）读出的 financials 与
+    "改造前"用长连接 read_sql 的结果一致，财务因子数值一致。"""
+    keys = ["code", "period", "metric_key"]
     legacy = sqlite3.connect(str(spy_db._db_path))
     legacy.row_factory = sqlite3.Row
     try:
         fin_legacy = pd.read_sql("SELECT code, period, metric_key, value FROM financials", legacy)
     finally:
         legacy.close()
+    fin_new = spy_db.scan_financials()
+    assert fin_new is not None
+    assert_frame_equal(
+        fin_new.sort_values(keys).reset_index(drop=True),
+        fin_legacy.sort_values(keys).reset_index(drop=True))
     with spy_db.connection(read_only=True) as conn:
-        fin_new = pd.read_sql("SELECT code, period, metric_key, value FROM financials", conn)
-    assert_frame_equal(fin_new, fin_legacy)
+        fin_conn = pd.read_sql("SELECT code, period, metric_key, value FROM financials", conn)
+    assert_frame_equal(fin_conn, fin_legacy)
     fm = ml_features.build_feature_matrix(spy_db, min_history=1)
     assert ((fm["Revenue_Growth"] - 20.0).abs() < 1e-9).all()   # 1.2e11 / 1.0e11 - 1，×100
     assert (fm["Gross_Margin"] == 0.9).all()
 
 
 def test_no_get_conn_left_in_parquet_cache_or_ml_features():
-    for rel in ("features/parquet_cache.py", "ml/features.py", "ml/monitor.py"):
+    for rel in ("features/parquet_cache.py", "ml/features.py", "ml/monitor.py",
+                "ml/feature_store.py"):
         src = (APP_DIR / rel).read_text(encoding="utf-8")
         assert "_get_conn(" not in src, f"{rel} 仍直接调用 _get_conn()"
     assert "open_conn(read_only=True, stmt_budget_ms=stmt_budget_ms)" in \
         (APP_DIR / "features" / "parquet_cache.py").read_text(encoding="utf-8")
-    assert "with db.connection(read_only=True) as conn:" in \
-        (APP_DIR / "ml" / "features.py").read_text(encoding="utf-8")
+    # QI-DL-061：ml/features.py 是纯 builder，无裸 SQL 原语、无直接拿连接；
+    # financials 读取统一收敛到 feature_store 的 db.scan_financials() 路由
+    src = (APP_DIR / "ml" / "features.py").read_text(encoding="utf-8")
+    assert "read_sql" not in src, "ml/features.py 仍有裸 read_sql"
+    assert "db.connection" not in src, "ml/features.py 仍直接拿连接"
+    assert "load_or_build_feature_matrix" in src or "feature_store" in src
+    fs_src = (APP_DIR / "ml" / "feature_store.py").read_text(encoding="utf-8")
+    assert "scan_financials" in fs_src, "feature_store 未走 db.scan_financials() 路由"

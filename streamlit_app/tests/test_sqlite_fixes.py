@@ -538,7 +538,9 @@ def test_migrated_call_sites_use_read_only_connections():
         # QI-DL-040：裸 SQL 已迁入 db.repo.grounding，经 QIDataDB.grounding() 门面取数（SQLite/PG 双后端）
         ("ai/data_grounder.py", "self.qi_db.grounding()"),
         ("features/parquet_cache.py", "open_conn(read_only=True, stmt_budget_ms=stmt_budget_ms)"),
-        ("ml/features.py", "with db.connection(read_only=True) as conn:"),
+        # QI-DL-061：ml/features.py 已重构为纯 builder（无裸连接/裸 SQL），
+        # financials 读取统一走 feature_store → db.scan_financials()（仓库层，SQLite 内部仍只读连接）
+        ("ml/feature_store.py", "scan_financials"),
     ]:
         src = (APP_DIR / rel).read_text(encoding="utf-8")
         assert needle in src, rel

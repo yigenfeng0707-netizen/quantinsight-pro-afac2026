@@ -22,6 +22,7 @@ from db.shim import apply_frame_shim, json_loads_flexible
 logger = logging.getLogger(__name__)
 
 _GET_PROFILE_SQL = "SELECT data_json FROM stock_profile WHERE code = :code"
+_FINANCIALS_SCAN_SQL = "SELECT code, period, metric_key, value FROM financials ORDER BY code, period, metric_key"
 
 
 def _upsert_profile_sql(is_pg: bool) -> str:
@@ -98,6 +99,21 @@ class FundamentalsRepository(Repository):
             raise
         logger.info("upsert_financials: 写入 %d 行", len(rows))
         return len(payload)
+
+    def scan_financials(self) -> Optional[pd.DataFrame]:
+        """全表 ``financials`` 的 4 个建模列（code, period, metric_key, value；跨后端，含 shim）。
+
+        QI-DL-061 内容寻址特征层的财务因子输入：全量行一次性读出（库内 ~4.7k 行），
+        供特征层做内容哈希与披露对齐。空表 → ``None``。
+        """
+        try:
+            with self.read() as conn:
+                df = pd.read_sql(text(_FINANCIALS_SCAN_SQL), conn)
+        except Exception as e:
+            logger.warning("scan_financials 失败: %s", e)
+            return None
+        df = apply_frame_shim(df, is_pg=self.is_pg)
+        return None if df.empty else df
 
     def get_financials(self, code: str, metric_keys: Optional[list] = None,
                        limit: int = 8) -> Optional[pd.DataFrame]:

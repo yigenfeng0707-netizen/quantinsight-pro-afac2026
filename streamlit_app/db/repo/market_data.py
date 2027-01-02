@@ -328,6 +328,21 @@ class MarketDataRepository(Repository):
             pct_change=COALESCE(excluded.pct_change, stock_history.pct_change),
             turnover=COALESCE(excluded.turnover, stock_history.turnover)"""
 
+    def scan_history(self) -> Optional[pd.DataFrame]:
+        """全表 ``stock_history``（ORDER BY code, date，跨后端，含 dtype shim）。
+
+        QI-DL-061 内容寻址特征层的读路径：与 ``get_stock_history_df``（SQLite parquet 缓存路径）
+        的列序/行序/dtype 语义一致（shim 后 ``date`` 为 str）。空表 → ``None``。
+        """
+        try:
+            with self.read() as conn:
+                df = _read_df(conn, "SELECT * FROM stock_history ORDER BY code, date", is_pg=self.is_pg)
+        except Exception as e:
+            logger.warning("scan_history 失败: %s", e)
+            return None
+        return None if df.empty else df
+
+
     def _meta(self, conn, table: str, count: int, source: str = "akshare") -> None:
         meta_upsert(conn, table, count, source, is_pg=self.is_pg)
 

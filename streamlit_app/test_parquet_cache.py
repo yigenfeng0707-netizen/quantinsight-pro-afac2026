@@ -511,12 +511,21 @@ def test_callers_match_legacy_sql(synthetic_db, cache_dir):
 
 
 def test_render_path_has_no_full_table_scan():
-    """QI-DL-023 守卫：ml/features.py 与 ml/monitor.py 的渲染路径不再直接全表扫 stock_history。"""
+    """QI-DL-023 守卫（QI-DL-061 语义演进）：ml/features.py 与 ml/monitor.py 的渲染路径
+    不再直接全表扫 stock_history。
+
+    QI-DL-061：``build_feature_matrix`` 委托 ``build_feature_matrix_ex`` → feature_store
+    内容寻址层（SQLite 经 parquet 缓存、PG 经 scan_history 仓库层），本函数源码
+    不再直接出现 ``get_stock_history_df(db)``，改为断言委托链与缓存命中路径。
+    """
     import inspect
     for fn in (ml_features.build_feature_matrix, ml_monitor.evaluate_predictions):
         src = inspect.getsource(fn)
         assert "FROM stock_history" not in src, f"{fn.__name__} 不应直接 read_sql 全表扫"
-        assert "get_stock_history_df(db)" in src, f"{fn.__name__} 应经 parquet 缓存读取"
+    src = inspect.getsource(ml_features.build_feature_matrix)
+    assert "build_feature_matrix_ex" in src, "build_feature_matrix 应委托 ex 入口"
+    fs_src = (Path(ml_features.__file__).parent / "feature_store.py").read_text(encoding="utf-8")
+    assert "get_stock_history_df" in fs_src, "feature_store SQLite 路径应经 parquet 缓存读取"
 
 
 # ============================================================================
