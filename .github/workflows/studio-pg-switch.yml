@@ -243,18 +243,20 @@ jobs:
           build = text_of("build.json")
           idx = run.rfind("[entrypoint] host=")
           boot = run[idx:] if idx >= 0 else run
-          for ln in boot.splitlines():
-              if ln.startswith("[pg]") or ln.startswith("[entrypoint]") or ln.startswith("[prepare_db]") or "[probe_env]" in ln:
-                  print(ln[:6000])
-          action = os.environ.get("ACTION", "")
-          problems = []
+          # 容器日志行带平台前缀（如 "[2027-01-02 14:52:13] [/bin/sh]: [pg] …"），因此用正则匹配而非行首 startswith
+          probe_re = re.compile(r"\[probe_env\] (\{.*\})\s*$")
           probe = None
           for ln in boot.splitlines():
-              if ln.startswith("[probe_env] ") and '"probe_version"' in ln:
+              if re.search(r"\[(pg|entrypoint|prepare_db)\]", ln) or "[probe_env]" in ln:
+                  print(ln[:12000])
+              m = probe_re.search(ln)
+              if m and '"probe_version"' in ln:
                   try:
-                      probe = json.loads(ln[len("[probe_env] "):])
+                      probe = json.loads(m.group(1))
                   except Exception:
                       probe = None
+          action = os.environ.get("ACTION", "")
+          problems = []
           if action == "enable":
               if "start done backend=postgres" not in boot:
                   problems.append("missing '[pg] start done backend=postgres' in current boot")
